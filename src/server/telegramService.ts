@@ -6,7 +6,7 @@ import { NewMessage, NewMessageEvent, Raw } from "telegram/events/index.js";
 import { db } from "./database";
 
 const DATA_DIR = path.join(process.cwd(), "data");
-const SESSION_FILE = path.join(DATA_DIR, "telegram_session.json");
+const LEGACY_SESSION_FILE = path.join(DATA_DIR, "telegram_session.json");
 
 export interface TelegramAccountInfo {
   id: number;
@@ -16,41 +16,48 @@ export interface TelegramAccountInfo {
   phone: string;
 }
 
-export class RealTelegramService {
+export interface IncomingMessagePayload {
+  accountId: number;
+  chatId: number;
+  chatTitle: string;
+  messageId: number;
+  senderName: string;
+  senderId?: string;
+  senderUsername?: string | null;
+  isOutgoing: boolean;
+  text: string;
+  rawMessage: any;
+}
+
+export class AccountTelegramService {
   private apiId: number = 25002565;
   private apiHash: string = "9b6218bccd56051ca8ac7acb9eb71066";
-  
+
+  public readonly accountId: number;
+  public readonly sessionFile: string;
+
   public client: TelegramClient | null = null;
   public pendingClient: TelegramClient | null = null;
   public pendingPhone: string = "";
   public pendingPhoneCodeHash: string = "";
-  
+
   public isConnected: boolean = false;
   public isRunning: boolean = false;
   public account: TelegramAccountInfo | null = null;
   public lastError: string | null = null;
 
-  // Synchronization and keep-alive timers
   private syncTimer: NodeJS.Timeout | null = null;
   private keepAliveTimer: NodeJS.Timeout | null = null;
   private isSyncing: boolean = false;
   private processedMsgCache: Map<string, number> = new Map();
 
-  // Callbacks for incoming messages and events
-  private onIncomingMessageCallback?: (data: {
-    chatId: number;
-    chatTitle: string;
-    messageId: number;
-    senderName: string;
-    senderId?: string;
-    senderUsername?: string | null;
-    isOutgoing: boolean;
-    text: string;
-    rawMessage: any;
-  }) => Promise<void>;
+  private onIncomingMessageCallback?: (data: IncomingMessagePayload) => Promise<void>;
 
-  constructor() {
+  constructor(accountId: number) {
+    this.accountId = accountId;
+    this.sessionFile = path.join(DATA_DIR, `telegram_session_${accountId}.json`);
     this.ensureDataDir();
+    this.migrateLegacySessionIfNeeded();
   }
 
   private ensureDataDir() {
@@ -59,11 +66,22 @@ export class RealTelegramService {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
     } catch (e) {
-      console.error("Failed to create data directory:", e);
+      console.error(`[Account #${this.accountId}] Failed to create data directory:`, e);
     }
   }
 
-  public setOnIncomingMessage(cb: (data: any) => Promise<void>) {
+  private migrateLegacySessionIfNeeded() {
+    try {
+      if (this.accountId === 1 && !fs.existsSync(this.sessionFile) && fs.existsSync(LEGACY_SESSION_FILE)) {
+        fs.copyFileSync(LEGACY_SESSION_FILE, this.sessionFile);
+        console.log(`[Account #1] Migrated legacy session -> ${this.sessionFile}`);
+      }
+    } catch (e) {
+      console.warn(`[Account #1] Legacy session migration warning:`, e);
+    }
+  }
+
+  public setOnIncomingMessage(cb: (data: IncomingMessagePayload) => Promise<void>) {
     this.onIncomingMessageCallback = cb;
   }
 
@@ -72,29 +90,41 @@ export class RealTelegramService {
     return Boolean(s && s.session);
   }
 
-  private loadSessionString(): { session: string; phone?: string } | null {
+  public getStatusCode(): "RUNNING" | "STOPPED" | "STARTING" | "RECONNECTING" | "ERROR" {
+    if (this.isConnected && this.isRunning) return "RUNNING";
+    if (this.lastError && !this.isConnected) return "ERROR";
+    return "STOPPED";
+  }
+
+  private loadSessionString(): { session: string; phone?: string; account?: TelegramAccountInfo } | null {
     try {
-      if (fs.existsSync(SESSION_FILE)) {
-        const raw = fs.readFileSync(SESSION_FILE, "utf-8");
+      if (fs.existsSync(this.sessionFile)) {
+        const raw = fs.readFileSync(this.sessionFile, "utf-8");
         return JSON.parse(raw);
       }
     } catch (e) {
-      console.error("Error reading session file:", e);
+      console.error(`[Account #${this.accountId}] Error reading session file:`, e);
     }
     return null;
+  }
+
+  public getCachedAccountProfile(): TelegramAccountInfo | null {
+    if (this.account) return this.account;
+    const saved = this.loadSessionString();
+    return saved?.account || null;
   }
 
   private saveSessionString(session: string, phone: string, account?: TelegramAccountInfo) {
     try {
       this.ensureDataDir();
       fs.writeFileSync(
-        SESSION_FILE,
+        this.sessionFile,
         JSON.stringify({ session, phone, account, updatedAt: new Date().toISOString() }, null, 2),
         "utf-8"
       );
-      console.log("[Telegram] Session saved to", SESSION_FILE);
+      console.log(`[Account #${this.accountId}] Session saved to ${this.sessionFile}`);
     } catch (e) {
-      console.error("Error saving session file:", e);
+      console.error(`[Account #${this.accountId}] Error saving session file:`, e);
     }
   }
 
@@ -112,7 +142,7 @@ export class RealTelegramService {
   }
 
   public handleSessionRevoked(reason?: string) {
-    console.warn(`[Telegram] Session revoked or expired (${reason || "SESSION_REVOKED"}). Cleaning up active session...`);
+    console.warn(`[Account #${this.accountId}] Session revoked or expired (${reason || "SESSION_REVOKED"}). Cleaning up active session...`);
     this.stopBackgroundSync();
     this.lastError = "تم إلغاء أو انتهاء صلاحية جلسة تيليجرام (SESSION_REVOKED). يرجى تسجيل الدخول مجددًا برقم الهاتف ورمز التحقق.";
     this.clearSession();
@@ -121,33 +151,54 @@ export class RealTelegramService {
   public clearSession() {
     this.stopBackgroundSync();
     try {
-      if (fs.existsSync(SESSION_FILE)) {
-        fs.unlinkSync(SESSION_FILE);
+      if (fs.existsSync(this.sessionFile)) {
+        fs.unlinkSync(this.sessionFile);
+      }
+      if (this.accountId === 1 && fs.existsSync(LEGACY_SESSION_FILE)) {
+        fs.unlinkSync(LEGACY_SESSION_FILE);
       }
       this.isConnected = false;
       this.isRunning = false;
       this.account = null;
+      if (this.pendingClient) {
+        try {
+          this.pendingClient.disconnect();
+        } catch (_) {}
+        this.pendingClient = null;
+      }
       if (this.client) {
         try {
           this.client.disconnect();
         } catch (_) {}
         this.client = null;
       }
-      console.log("[Telegram] Session cleared and client disconnected cleanly.");
+      console.log(`[Account #${this.accountId}] Session cleared and client disconnected cleanly.`);
     } catch (e) {
-      console.error("Error clearing session:", e);
+      console.error(`[Account #${this.accountId}] Error clearing session:`, e);
     }
+  }
+
+  public async pauseOnly() {
+    this.isRunning = false;
+    db.setAccountShouldRun(this.accountId, false);
   }
 
   public async autoConnect(): Promise<boolean> {
     const saved = this.loadSessionString();
     if (!saved || !saved.session) {
-      console.log("[Telegram] No existing session found on disk. Waiting for user login.");
       return false;
     }
 
-    console.log("[Telegram] Existing session found. Initializing Telegram Client...");
+    const accountRec = db.getAccountRecord(this.accountId);
+    console.log(`[Account #${this.accountId}] Existing session found. Initializing Telegram Client...`);
     try {
+      if (this.client) {
+        try {
+          await this.client.disconnect();
+        } catch (_) {}
+        this.client = null;
+      }
+
       const session = new StringSession(saved.session);
       this.client = new TelegramClient(session, this.apiId, this.apiHash, {
         connectionRetries: 3,
@@ -159,7 +210,7 @@ export class RealTelegramService {
 
       const authorized = await this.client.checkAuthorization();
       if (!authorized) {
-        console.warn("[Telegram] Saved session is no longer authorized (SESSION_REVOKED).");
+        console.warn(`[Account #${this.accountId}] Saved session is no longer authorized.`);
         this.handleSessionRevoked("Saved session unauthorized");
         return false;
       }
@@ -173,16 +224,16 @@ export class RealTelegramService {
         phone: me.phone || saved.phone || "",
       };
       this.isConnected = true;
-      this.isRunning = true;
+      this.isRunning = accountRec.should_run !== false;
       this.lastError = null;
 
-      console.log(`[Telegram] Authenticated successfully as @${this.account.username || this.account.first_name} (ID: ${this.account.id})`);
+      console.log(`[Account #${this.accountId}] Authenticated as @${this.account.username || this.account.first_name} (Running: ${this.isRunning})`);
 
       this.registerEventHandler();
       this.startBackgroundSync();
       return true;
     } catch (err: any) {
-      console.error("[Telegram] Auto-connect failed:", err);
+      console.error(`[Account #${this.accountId}] Auto-connect failed:`, err);
       if (this.isAuthError(err)) {
         this.handleSessionRevoked(err?.message || "SESSION_REVOKED");
       } else {
@@ -199,10 +250,9 @@ export class RealTelegramService {
     }
   }
 
-  // Step 1: Request Login Code from Telegram
   public async requestCode(phoneNumber: string): Promise<{ success: boolean; phoneCodeHash: string; isCodeViaApp?: boolean; message?: string }> {
     const cleanPhone = phoneNumber.trim().replace(/\s+/g, "");
-    console.log(`[Telegram] Initiating MTProto sendCode for ${cleanPhone}...`);
+    console.log(`[Account #${this.accountId}] Initiating MTProto sendCode for ${cleanPhone}...`);
 
     try {
       if (this.pendingClient) {
@@ -228,7 +278,6 @@ export class RealTelegramService {
       this.pendingPhone = cleanPhone;
       this.pendingPhoneCodeHash = res.phoneCodeHash;
 
-      console.log(`[Telegram] Code sent successfully via Telegram. Hash: ${res.phoneCodeHash}, ViaApp: ${res.isCodeViaApp}`);
       return {
         success: true,
         phoneCodeHash: res.phoneCodeHash,
@@ -238,35 +287,29 @@ export class RealTelegramService {
           : "تم إرسال رمز تسجيل الدخول عبر رسالة نصية SMS إلى هاتفك."
       };
     } catch (err: any) {
-      console.error("[Telegram] requestCode error:", err);
-      let rawMsg = err.message || String(err);
+      console.error(`[Account #${this.accountId}] requestCode error:`, err);
+      const rawMsg = err.message || String(err);
       let userMsg = rawMsg;
-      
+
       if (rawMsg.includes("PHONE_NUMBER_INVALID")) {
         userMsg = "رقم الهاتف غير صالح في تيليجرام (PHONE_NUMBER_INVALID). يرجى التأكد من كتابة المفتاح الدولي بشكل صحيح مثل +967xxxxxxxxx";
       } else if (rawMsg.includes("PHONE_NUMBER_UNREGISTERED")) {
-        userMsg = "رقم الهاتف هذا غير مسجل في تيليجرام (PHONE_NUMBER_UNREGISTERED). يرجى تسجيل حساب في تطبيق Telegram أولاً.";
+        userMsg = "رقم الهاتف هذا غير مسجل في تيليجرام (PHONE_NUMBER_UNREGISTERED).";
       } else if (rawMsg.includes("FLOOD_WAIT")) {
-        userMsg = `تم حظرك مؤقتاً من قبل تيليجرام لتكرار المحاولات (${rawMsg}). يرجى الانتظار والمحاولة لاحقاً.`;
-      } else if (rawMsg.includes("AUTH_KEY_UNREGISTERED")) {
-        userMsg = "انتهت صلاحية جلسة الاتصال بمفتاح MTProto. جاري إعادة تهيئة المفتاح.";
+        userMsg = `تم حظرك مؤقتاً لتكرار المحاولات (${rawMsg}). يرجى الانتظار والمحاولة لاحقاً.`;
       }
-      
-      const errorToThrow = new Error(`${userMsg} [الخطأ الأصلي من Telegram: ${rawMsg}]`);
-      throw errorToThrow;
+
+      throw new Error(`${userMsg} [الخطأ الأصلي من Telegram: ${rawMsg}]`);
     }
   }
 
-  // Step 2: Verify Code and optional 2FA Password
   public async verifyCode(
     code: string,
     password?: string
   ): Promise<{ success: boolean; requires2FA?: boolean; account?: TelegramAccountInfo; error?: string }> {
     if (!this.pendingClient || !this.pendingPhone || !this.pendingPhoneCodeHash) {
-      throw new Error("لم يتم العثور على طلب تسجيل دخول نشط. يرجى طلب الرمز أولاً.");
+      throw new Error("لم يتم العثور على طلب تسجيل دخول نشط لهذا الحساب. يرجى طلب الرمز أولاً.");
     }
-
-    console.log(`[Telegram] Verifying code for ${this.pendingPhone}...`);
 
     try {
       let user: any = null;
@@ -283,7 +326,6 @@ export class RealTelegramService {
       } catch (signInErr: any) {
         if (signInErr.message?.includes("SESSION_PASSWORD_NEEDED")) {
           if (!password) {
-            console.log("[Telegram] 2FA Password is required for this account.");
             return {
               success: false,
               requires2FA: true,
@@ -291,7 +333,6 @@ export class RealTelegramService {
             };
           }
 
-          console.log("[Telegram] Computing 2FA SRP Check...");
           const passwordSrp = await this.pendingClient.invoke(new Api.account.GetPassword());
           const passwordSrpResult = await telegramPassword.computeCheck(passwordSrp, password);
           const res2fa = await this.pendingClient.invoke(
@@ -305,12 +346,16 @@ export class RealTelegramService {
         }
       }
 
-      // Successful auth!
+      if (this.client && this.client !== this.pendingClient) {
+        try {
+          await this.client.disconnect();
+        } catch (_) {}
+      }
+
       this.client = this.pendingClient;
       this.pendingClient = null;
 
       const sessionString = (this.client.session as any).save();
-
       const me = user || ((await this.client.getMe()) as Api.User);
       this.account = {
         id: Number(me.id),
@@ -324,44 +369,58 @@ export class RealTelegramService {
       this.isConnected = true;
       this.isRunning = true;
       this.lastError = null;
+      db.setAccountShouldRun(this.accountId, true);
 
-      console.log(`[Telegram] Login complete! User: @${this.account.username || this.account.first_name} (ID: ${this.account.id})`);
+      // Auto-label account workspace if still default generic name
+      const rec = db.getAccountRecord(this.accountId);
+      if (rec && (rec.label.startsWith("حساب تيليجرام") || rec.label.startsWith("الحساب الرئيسي"))) {
+        const display = this.account.username
+          ? `@${this.account.username}`
+          : this.account.first_name || this.account.phone;
+        if (display) {
+          db.updateAccountLabel(this.accountId, display);
+        }
+      }
 
       this.registerEventHandler();
+      this.startBackgroundSync();
 
       return {
         success: true,
         account: this.account,
       };
     } catch (err: any) {
-      console.error("[Telegram] verifyCode error:", err);
-      let raw = err.message || String(err);
+      console.error(`[Account #${this.accountId}] verifyCode error:`, err);
+      const raw = err.message || String(err);
       let msg = raw;
       if (raw.includes("PHONE_CODE_INVALID") || raw.includes("PHONE_CODE_EXPIRED")) {
-        msg = "رمز التحقق غير صحيح أو انتهت صلاحيته في تيليجرام (PHONE_CODE_INVALID). يرجى التأكد وإعادة المحاولة.";
+        msg = "رمز التحقق غير صحيح أو انتهت صلاحيته في تيليجرام.";
       } else if (raw.includes("PASSWORD_HASH_INVALID")) {
-        msg = "كلمة مرور التحقق بخطوتين (2FA) غير صحيحة (PASSWORD_HASH_INVALID).";
+        msg = "كلمة مرور التحقق بخطوتين (2FA) غير صحيحة.";
       }
       throw new Error(`${msg} [خطأ تيليجرام: ${raw}]`);
     }
   }
 
-  // Step 3: Verify 2FA Cloud Password independently
   public async verifyPassword(password: string): Promise<{ success: boolean; account?: TelegramAccountInfo; error?: string }> {
     if (!this.pendingClient) {
-      throw new Error("لم يتم العثور على جلسة تسجيل دخول نشطة. يرجى طلب الرمز أولاً.");
+      throw new Error("لم يتم العثور على جلسة تسجيل دخول نشطة لهذا الحساب. يرجى طلب الرمز أولاً.");
     }
 
     try {
-      console.log("[Telegram] Computing 2FA SRP Check for verifyPassword...");
       const passwordSrp = await this.pendingClient.invoke(new Api.account.GetPassword());
       const passwordSrpResult = await telegramPassword.computeCheck(passwordSrp, password);
-      const res2fa = await this.pendingClient.invoke(
+      await this.pendingClient.invoke(
         new Api.auth.CheckPassword({
           password: passwordSrpResult,
         })
       );
-      const user = (res2fa as any).user;
+
+      if (this.client && this.client !== this.pendingClient) {
+        try {
+          await this.client.disconnect();
+        } catch (_) {}
+      }
 
       this.client = this.pendingClient;
       this.pendingClient = null;
@@ -370,9 +429,9 @@ export class RealTelegramService {
       const me = (await this.client.getMe()) as any;
       this.account = {
         id: Number(me.id),
-        username: me.username || null,
+        username: me.username || "",
         first_name: me.firstName || "Telegram User",
-        last_name: me.lastName || null,
+        last_name: me.lastName || "",
         phone: me.phone || this.pendingPhone,
       };
 
@@ -380,17 +439,28 @@ export class RealTelegramService {
       this.isConnected = true;
       this.isRunning = true;
       this.lastError = null;
+      db.setAccountShouldRun(this.accountId, true);
 
-      console.log(`[Telegram] 2FA Login complete! User: @${this.account.username || this.account.first_name} (ID: ${this.account.id})`);
+      const rec = db.getAccountRecord(this.accountId);
+      if (rec && (rec.label.startsWith("حساب تيليجرام") || rec.label.startsWith("الحساب الرئيسي"))) {
+        const display = this.account.username
+          ? `@${this.account.username}`
+          : this.account.first_name || this.account.phone;
+        if (display) {
+          db.updateAccountLabel(this.accountId, display);
+        }
+      }
+
       this.registerEventHandler();
+      this.startBackgroundSync();
 
       return {
         success: true,
         account: this.account,
       };
     } catch (err: any) {
-      console.error("[Telegram] verifyPassword error:", err);
-      let raw = err.message || String(err);
+      console.error(`[Account #${this.accountId}] verifyPassword error:`, err);
+      const raw = err.message || String(err);
       let msg = raw;
       if (raw.includes("PASSWORD_HASH_INVALID")) {
         msg = "كلمة مرور التحقق بخطوتين (2FA) غير صحيحة.";
@@ -399,24 +469,18 @@ export class RealTelegramService {
     }
   }
 
-  // Unified Message Processing Pipeline
   public async processMessage(msg: any, knownGroupTitle?: string) {
     if (!msg || !this.isRunning) return;
 
     try {
-      // 1. Extract text from message body or media caption
       const text = msg.message || msg.text || msg.caption || "";
       if (!text || !text.trim()) return;
 
-      const textPreview = text.length > 80 ? text.slice(0, 80) + "..." : text;
-
-      // 2. Determine Outgoing vs Incoming
       const isOutgoing = Boolean(msg.out);
 
-      // 3. Sender Identification (NEVER EXCLUDE OTHER MEMBERS)
-      let senderId: string = "";
+      let senderId = "";
       let senderUsername: string | null = null;
-      let senderName: string = isOutgoing ? "حسابي (Self / Outgoing)" : "عضو في المجموعة";
+      let senderName = isOutgoing ? "حسابي (Self / Outgoing)" : "عضو في المجموعة";
 
       if (isOutgoing && this.account) {
         senderId = String(this.account.id || "");
@@ -453,7 +517,6 @@ export class RealTelegramService {
         senderId = String(msg.senderId);
       }
 
-      // 4. Chat and Peer Identification
       let chatIdStr = "";
       let chatIdNum = 0;
       const peer = msg.peerId;
@@ -478,55 +541,34 @@ export class RealTelegramService {
         chatIdNum = Number(msg.chatId);
       }
 
-      // 5. Robust Group vs Broadcast Channel / Private Chat Detection
-      // Project Rules:
-      // - Groups: monitored
-      // - Private Chats: NOT monitored
-      // - Channels (Broadcast): NOT monitored
-      // - Bots: NOT monitored
-      // - Saved Messages: NOT monitored
       let isGroup = false;
-
       if (isChatPeer) {
         isGroup = true;
       } else if (isChannelPeer) {
-        // If msg.post is true, it is an administrative broadcast channel post, NOT a group
-        if (msg.post) {
-          isGroup = false;
-        } else {
-          isGroup = true; // Supergroup / megagroup
-        }
+        isGroup = !msg.post;
       } else if (isUserPeer) {
-        isGroup = false; // Direct message / Bot / Saved Messages
+        isGroup = false;
       }
 
-      // Also check against monitored groups in database
+      const accountGroups = db.getMonitoredGroups(this.accountId);
       if (!isGroup && chatIdStr) {
         const bareId = chatIdStr.replace(/^-100|-/, "");
-        const inDb = db.getMonitoredGroups().some((g) => {
+        const inDb = accountGroups.some((g) => {
           const gStr = String(g.chat_id);
           return gStr === chatIdStr || gStr.replace(/^-100|-/, "") === bareId;
         });
-        if (inDb) {
-          isGroup = true;
-        }
+        if (inDb) isGroup = true;
       }
 
-      // If not a group, skip
-      if (!isGroup) {
-        return;
-      }
+      if (!isGroup) return;
 
-      // 6. Accurate Chat Title Resolution
       let chatTitle = knownGroupTitle || "";
       if (!chatTitle || chatTitle === "مجموعة تيليجرام") {
         const bareId = chatIdStr.replace(/^-100|-/, "");
-        const dbGroup = db.getMonitoredGroups().find(
+        const dbGroup = accountGroups.find(
           (g) => String(g.chat_id) === chatIdStr || String(g.chat_id).replace(/^-100|-/, "") === bareId
         );
-        if (dbGroup && dbGroup.title) {
-          chatTitle = dbGroup.title;
-        }
+        if (dbGroup && dbGroup.title) chatTitle = dbGroup.title;
       }
       if (!chatTitle || chatTitle === "مجموعة تيليجرام") {
         try {
@@ -538,27 +580,11 @@ export class RealTelegramService {
           }
         } catch (_) {}
       }
-      if (!chatTitle) {
-        chatTitle = "مجموعة تيليجرام";
-      }
+      if (!chatTitle) chatTitle = "مجموعة تيليجرام";
 
-      // 7. Diagnostic Logging
-      console.log(`\n========================================`);
-      console.log(`[Telegram Message Detected]`);
-      console.log(`  chat_id: ${chatIdStr || chatIdNum}`);
-      console.log(`  chat_title: "${chatTitle}"`);
-      console.log(`  sender_id: ${senderId || "Unknown"}`);
-      console.log(`  sender_name: "${senderName}"`);
-      console.log(`  sender_username: ${senderUsername || "N/A"}`);
-      console.log(`  is_outgoing: ${isOutgoing}`);
-      console.log(`  message_id: ${msg.id}`);
-      console.log(`  text preview: "${textPreview}"`);
-      console.log(`  is_group: ${isGroup}`);
-      console.log(`========================================\n`);
-
-      // 8. Dispatch to match and forward handler
       if (this.onIncomingMessageCallback) {
         await this.onIncomingMessageCallback({
+          accountId: this.accountId,
           chatId: chatIdNum,
           chatTitle,
           messageId: msg.id,
@@ -571,16 +597,14 @@ export class RealTelegramService {
         });
       }
     } catch (err) {
-      console.error("[Telegram] Error in processMessage:", err);
+      console.error(`[Account #${this.accountId}] Error in processMessage:`, err);
     }
   }
 
-  // Register MTProto real-time event listener for Group Messages
   private registerEventHandler() {
     if (!this.client) return;
 
     try {
-      // 1. High-Level NewMessage Listener
       this.client.addEventHandler(async (event: NewMessageEvent) => {
         if (!this.isRunning) return;
         const msg = event.message;
@@ -594,7 +618,6 @@ export class RealTelegramService {
           }
         } catch (_) {}
 
-        // Resolve chatId for dedup cache
         const peer = msg.peerId;
         let cId = "";
         if (peer instanceof Api.PeerChannel || (peer as any)?.className === "PeerChannel") {
@@ -611,7 +634,6 @@ export class RealTelegramService {
         await this.processMessage(msg, groupTitle);
       }, new NewMessage({}));
 
-      // 2. Raw MTProto Update Listener for Zero-Drop Resiliency
       this.client.addEventHandler(async (update: any) => {
         if (!this.isRunning) return;
         try {
@@ -635,20 +657,14 @@ export class RealTelegramService {
           }
         } catch (_) {}
       }, new Raw({}));
-
-      console.log("[Telegram] MTProto Real-Time Event Listener active for ALL member messages in subscribed groups!");
     } catch (e) {
-      console.error("[Telegram] Failed to register event handler:", e);
+      console.error(`[Account #${this.accountId}] Failed to register event handler:`, e);
     }
   }
 
-  // Background Channel Synchronizer & Push Keep-Alive Worker
   public startBackgroundSync() {
     this.stopBackgroundSync();
 
-    console.log("[Telegram Sync Worker] Starting triple-layer monitoring & channel keep-alive worker...");
-
-    // Initialize baseline message cache from current dialogs to prevent historic replay on startup
     if (this.client && this.isConnected) {
       this.client
         .getDialogs({ limit: 40 })
@@ -662,7 +678,6 @@ export class RealTelegramService {
         .catch(() => {});
     }
 
-    // 1. Keep-Alive Loop: Clean ping every 25s
     this.keepAliveTimer = setInterval(async () => {
       if (!this.client || !this.isConnected || !this.isRunning) return;
       try {
@@ -674,7 +689,6 @@ export class RealTelegramService {
       }
     }, 25000);
 
-    // 2. Active Channel Fast-Syncer: Checks active dialogs every 2.5s for instant capture across ALL groups
     this.syncTimer = setInterval(async () => {
       if (!this.client || !this.isConnected || !this.isRunning || this.isSyncing) return;
       this.isSyncing = true;
@@ -685,7 +699,6 @@ export class RealTelegramService {
 
         for (const d of dialogs) {
           if (!this.isRunning || !this.isConnected || !this.client) break;
-          // Only inspect groups (regular groups, supergroups, megagroups)
           if (!d.isGroup) continue;
 
           const msg = d.message;
@@ -697,7 +710,6 @@ export class RealTelegramService {
           if (this.processedMsgCache.has(cacheKey)) continue;
           this.processedMsgCache.set(cacheKey, Date.now());
 
-          // Keep cache bounded
           if (this.processedMsgCache.size > 5000) {
             const keys = Array.from(this.processedMsgCache.keys());
             for (let i = 0; i < 500; i++) {
@@ -705,10 +717,8 @@ export class RealTelegramService {
             }
           }
 
-          // Process the newest message for this group
           await this.processMessage(msg, d.title);
 
-          // If there were multiple unread messages in this group, fetch the last few unread messages
           if (d.unreadCount && d.unreadCount > 1) {
             try {
               const extraMsgs = await this.client.getMessages(d.inputEntity, {
@@ -747,7 +757,6 @@ export class RealTelegramService {
     }
   }
 
-  // Native MTProto message forwarding
   public async forwardMessage(
     recipientUsername: string,
     fromChatId: number,
@@ -760,31 +769,25 @@ export class RealTelegramService {
 
     try {
       const cleanUsername = recipientUsername.startsWith("@") ? recipientUsername : `@${recipientUsername}`;
-      console.log(`[Telegram] Forwarding message #${messageId} from chat ${fromChatId} to ${cleanUsername}...`);
-
       const recipientEntity = await this.client.getInputEntity(cleanUsername);
 
-      // Method 1: If rawMessage is available, try rawMessage.forwardTo
       if (rawMessage && typeof rawMessage.forwardTo === "function") {
         try {
           await rawMessage.forwardTo(recipientEntity);
-          console.log(`[Telegram] Forwarded #${messageId} to ${cleanUsername} via rawMessage.forwardTo successfully!`);
           return { success: true };
         } catch (fwdErr: any) {
-          console.warn(`[Telegram] rawMessage.forwardTo fallback to client.forwardMessages:`, fwdErr?.message || fwdErr);
+          console.warn(`[Account #${this.accountId}] rawMessage.forwardTo fallback:`, fwdErr?.message || fwdErr);
         }
       }
 
-      // Method 2: Standard client.forwardMessages
       await this.client.forwardMessages(recipientEntity, {
         messages: [messageId],
         fromPeer: fromChatId,
       });
 
-      console.log(`[Telegram] Forwarded #${messageId} to ${cleanUsername} successfully!`);
       return { success: true };
     } catch (err: any) {
-      console.error(`[Telegram] Failed to forward message #${messageId} to ${recipientUsername}:`, err);
+      console.error(`[Account #${this.accountId}] Failed forward #${messageId} to ${recipientUsername}:`, err);
       if (this.isAuthError(err)) {
         this.handleSessionRevoked(err?.message || "SESSION_REVOKED");
       }
@@ -796,7 +799,6 @@ export class RealTelegramService {
     }
   }
 
-  // Fetch real subscribed dialogs/groups
   public async getDialogGroups(): Promise<Array<{ id: number; chatId: number; title: string; username: string | null; membersCount: number }>> {
     if (!this.client || !this.isConnected) {
       return [];
@@ -837,7 +839,7 @@ export class RealTelegramService {
         };
       });
     } catch (err: any) {
-      console.error("[Telegram] Failed to fetch dialogs:", err);
+      console.error(`[Account #${this.accountId}] Failed to fetch dialogs:`, err);
       if (this.isAuthError(err)) {
         this.handleSessionRevoked(err?.message || "SESSION_REVOKED");
       }
@@ -846,4 +848,93 @@ export class RealTelegramService {
   }
 }
 
-export const telegramService = new RealTelegramService();
+export class TelegramAccountManager {
+  private instances: Map<number, AccountTelegramService> = new Map();
+  private onIncomingMessageCallback?: (data: IncomingMessagePayload) => Promise<void>;
+
+  public setOnIncomingMessage(cb: (data: IncomingMessagePayload) => Promise<void>) {
+    this.onIncomingMessageCallback = cb;
+    for (const service of this.instances.values()) {
+      service.setOnIncomingMessage(cb);
+    }
+  }
+
+  public getService(accountId?: number): AccountTelegramService {
+    const resolvedId = accountId ?? db.getDefaultAccountId();
+    let instance = this.instances.get(resolvedId);
+    if (!instance) {
+      instance = new AccountTelegramService(resolvedId);
+      if (this.onIncomingMessageCallback) {
+        instance.setOnIncomingMessage(this.onIncomingMessageCallback);
+      }
+      this.instances.set(resolvedId, instance);
+    }
+    return instance;
+  }
+
+  public async autoConnectAll(accountIds: number[]): Promise<void> {
+    await Promise.all(
+      accountIds.map(async (id) => {
+        const svc = this.getService(id);
+        const connected = await svc.autoConnect();
+        if (connected) {
+          try {
+            const dialogGroups = await svc.getDialogGroups();
+            if (dialogGroups.length > 0) {
+              db.syncMonitoredGroups(dialogGroups, id);
+            }
+          } catch (err) {
+            console.error(`[Account #${id}] Auto group sync error:`, err);
+          }
+        }
+      })
+    );
+  }
+
+  public async reconnectRunningAccounts(accountIds: number[]): Promise<void> {
+    for (const id of accountIds) {
+      const rec = db.getAccountRecord(id);
+      const svc = this.getService(id);
+      if (rec.should_run && svc.hasSession() && (!svc.isConnected || !svc.client)) {
+        console.log(`[Auto-Reconnect] Account #${id} disconnected while active. Reconnecting...`);
+        try {
+          await svc.autoConnect();
+        } catch (e) {
+          console.error(`[Auto-Reconnect] Account #${id} failed:`, e);
+        }
+      }
+    }
+  }
+
+  public removeService(accountId: number) {
+    const svc = this.instances.get(accountId);
+    if (svc) {
+      svc.clearSession();
+      this.instances.delete(accountId);
+    } else {
+      const sessionFile = path.join(DATA_DIR, `telegram_session_${accountId}.json`);
+      if (fs.existsSync(sessionFile)) {
+        try {
+          fs.unlinkSync(sessionFile);
+        } catch (_) {}
+      }
+    }
+  }
+
+  public anyConnected(): boolean {
+    for (const svc of this.instances.values()) {
+      if (svc.isConnected) return true;
+    }
+    return false;
+  }
+
+  public anyRunning(): boolean {
+    for (const svc of this.instances.values()) {
+      if (svc.isRunning) return true;
+    }
+    return false;
+  }
+}
+
+export const telegramManager = new TelegramAccountManager();
+export const telegramService = telegramManager.getService(1);

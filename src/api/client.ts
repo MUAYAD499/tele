@@ -1,4 +1,5 @@
 import {
+  AccountSummary,
   SystemStatus,
   Keyword,
   Recipient,
@@ -10,11 +11,28 @@ import {
 } from "../types";
 
 const BASE_URL = "/api";
+const ACTIVE_ACCOUNT_STORAGE_KEY = "active_telegram_account_id";
 
-async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
+export function getActiveAccountId(): number {
+  const raw = localStorage.getItem(ACTIVE_ACCOUNT_STORAGE_KEY);
+  const parsed = raw ? parseInt(raw, 10) : 1;
+  return Number.isNaN(parsed) || parsed < 1 ? 1 : parsed;
+}
+
+export function setActiveAccountId(accountId: number): void {
+  localStorage.setItem(ACTIVE_ACCOUNT_STORAGE_KEY, String(accountId));
+}
+
+async function request<T>(
+  endpoint: string,
+  options?: RequestInit & { accountId?: number }
+): Promise<T> {
   const token = localStorage.getItem("telegram_auth_token");
+  const accountId = options?.accountId ?? getActiveAccountId();
+
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    "X-Account-Id": String(accountId),
     ...(options?.headers as Record<string, string>),
   };
 
@@ -29,7 +47,9 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    const err: any = new Error(errorData.detail || errorData.error || errorData.message || `HTTP error! status: ${res.status}`);
+    const err: any = new Error(
+      errorData.detail || errorData.error || errorData.message || `HTTP error! status: ${res.status}`
+    );
     if (errorData.requires_2fa || errorData.status === "2fa_required") {
       err.requires_2fa = true;
       err.status = "2fa_required";
@@ -41,6 +61,42 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // Multi-Account Management
+  getAccounts: () => request<AccountSummary[]>("/accounts"),
+  createAccount: (label?: string, cloneFromAccountId?: number) =>
+    request<{ success: boolean; account: AccountSummary }>("/accounts", {
+      method: "POST",
+      body: JSON.stringify({ label, clone_from_account_id: cloneFromAccountId }),
+    }),
+  renameAccount: (id: number, label: string) =>
+    request<{ success: boolean; account: AccountSummary }>(`/accounts/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ label }),
+    }),
+  deleteAccount: (id: number) =>
+    request<{ success: boolean; message: string }>(`/accounts/${id}`, {
+      method: "DELETE",
+    }),
+  disconnectAccount: (id: number) =>
+    request<{ success: boolean; message: string; account: AccountSummary }>(`/accounts/${id}/disconnect`, {
+      method: "POST",
+    }),
+  startAccount: (id: number) =>
+    request<{ success: boolean; status: string; message?: string; error?: string; account?: AccountSummary }>(`/accounts/${id}/start`, {
+      method: "POST",
+      accountId: id,
+    }),
+  stopAccount: (id: number) =>
+    request<{ success: boolean; status: string; message?: string; account?: AccountSummary }>(`/accounts/${id}/stop`, {
+      method: "POST",
+      accountId: id,
+    }),
+  restartAccount: (id: number) =>
+    request<{ success: boolean; status: string; message?: string; account?: AccountSummary }>(`/accounts/${id}/restart`, {
+      method: "POST",
+      accountId: id,
+    }),
+
   // Auth
   login: (credentials: { username: string; password: string }) =>
     request<{ access_token: string; token_type: string; user: string }>("/auth/login", {
@@ -50,57 +106,67 @@ export const api = {
   getAutoToken: () => request<{ access_token: string; user?: string }>("/auth/token"),
   getMe: () => request<{ username: string; authenticated: boolean }>("/auth/me"),
 
-  // System
+  // System (Account-Scoped)
   getStatus: () => request<SystemStatus>("/system/status"),
   startSystem: () => request<{ success: boolean; status: string; message: string }>("/system/start", { method: "POST" }),
   stopSystem: () => request<{ success: boolean; status: string; message: string }>("/system/stop", { method: "POST" }),
   restartSystem: () => request<{ success: boolean; status: string; message: string }>("/system/restart", { method: "POST" }),
 
-  // Telegram Auth (Direct relative paths, resilient with alias fallback)
-  requestTelegramCode: async (phone: string) => {
+  // Telegram Auth (Account-Scoped)
+  requestTelegramCode: async (phone: string, accountId?: number) => {
+    const targetId = accountId ?? getActiveAccountId();
     try {
       return await request<{ success: boolean; phone_code_hash?: string; message?: string; error?: string }>("/telegram/send-code", {
         method: "POST",
-        body: JSON.stringify({ phone }),
+        accountId: targetId,
+        body: JSON.stringify({ phone, account_id: targetId }),
       });
-    } catch (err: any) {
+    } catch {
       try {
         return await request<{ success: boolean; phone_code_hash?: string; message?: string; error?: string }>("/auth/send-code", {
           method: "POST",
-          body: JSON.stringify({ phone }),
+          accountId: targetId,
+          body: JSON.stringify({ phone, account_id: targetId }),
         });
-      } catch (err2: any) {
+      } catch {
         return await request<{ success: boolean; phone_code_hash?: string; message?: string; error?: string }>("/system/telegram/request-code", {
           method: "POST",
-          body: JSON.stringify({ phone }),
+          accountId: targetId,
+          body: JSON.stringify({ phone, account_id: targetId }),
         });
       }
     }
   },
-  verifyTelegramCode: async (code: string, password?: string, phone?: string, phone_code_hash?: string) => {
+  verifyTelegramCode: async (code: string, password?: string, phone?: string, phone_code_hash?: string, accountId?: number) => {
+    const targetId = accountId ?? getActiveAccountId();
     try {
       return await request<{ success: boolean; status?: string; requires_2fa?: boolean; message?: string; user?: any; error?: string }>("/telegram/verify", {
         method: "POST",
-        body: JSON.stringify({ code, password, phone, phone_code_hash }),
+        accountId: targetId,
+        body: JSON.stringify({ code, password, phone, phone_code_hash, account_id: targetId }),
       });
     } catch (err: any) {
       if (err.requires_2fa || err.status === "2fa_required") throw err;
       return await request<{ success: boolean; status?: string; requires_2fa?: boolean; message?: string; user?: any; error?: string }>("/system/telegram/verify-code", {
         method: "POST",
-        body: JSON.stringify({ code, password, phone, phone_code_hash }),
+        accountId: targetId,
+        body: JSON.stringify({ code, password, phone, phone_code_hash, account_id: targetId }),
       });
     }
   },
-  verifyTelegramPassword: async (password: string) => {
+  verifyTelegramPassword: async (password: string, accountId?: number) => {
+    const targetId = accountId ?? getActiveAccountId();
     try {
       return await request<{ success: boolean; status?: string; message?: string; user?: any; error?: string }>("/telegram/verify-password", {
         method: "POST",
-        body: JSON.stringify({ password }),
+        accountId: targetId,
+        body: JSON.stringify({ password, account_id: targetId }),
       });
-    } catch (err: any) {
+    } catch {
       return await request<{ success: boolean; status?: string; message?: string; user?: any; error?: string }>("/system/telegram/verify-password", {
         method: "POST",
-        body: JSON.stringify({ password }),
+        accountId: targetId,
+        body: JSON.stringify({ password, account_id: targetId }),
       });
     }
   },

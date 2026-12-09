@@ -1,8 +1,6 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Settings,
-  Radio,
-  Shield,
   Clock,
   Sparkles,
   Save,
@@ -33,6 +31,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (settings) {
+      setForwardDelay(settings.forwarding.forward_delay ?? 2.0);
+      setRetryAttempts(settings.forwarding.retry_attempts ?? 3);
+      setTimezone(settings.system.timezone ?? "Asia/Aden");
+      setLogLevel(settings.system.log_level ?? "INFO");
+    }
+  }, [settings]);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -44,7 +51,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         timezone,
         log_level: logLevel
       });
-      setSuccessMsg("تم حفظ وتطبيق الإعدادات بنجاح");
+      setSuccessMsg("تم حفظ وتطبيق إعدادات هذا الحساب بنجاح");
       setTimeout(() => setSuccessMsg(null), 3000);
       onRefresh();
     } catch (err: any) {
@@ -63,10 +70,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="p-2 rounded-lg bg-blue-500/10 text-blue-400 border border-blue-500/20">
               <Settings className="w-5 h-5" />
             </div>
-            <h2 className="text-base font-bold text-white">إعدادات النظام و Telegram Userbot</h2>
+            <h2 className="text-base font-bold text-white">إعدادات الحساب و Telegram Userbot</h2>
           </div>
           <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-            التحكم في معايير تشغيل Userbot، مهل إعادة التوجيه لمنع قيود FloodWait، وتفاصيل أمان الجلسة والاتصال.
+            التحكم في معايير تشغيل هذا الحساب، مهل إعادة التوجيه لمنع قيود FloodWait، وتفاصيل جلسته الدائمة المستقلة.
           </p>
         </div>
       </div>
@@ -86,7 +93,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )}
 
       <form onSubmit={handleSave} className="space-y-6">
-        {/* Telegram Credentials & Session Card */}
         <div className="p-6 rounded-2xl bg-[#0a0c10] border border-white/5 space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-white/5">
             <div className="flex items-center gap-2">
@@ -96,7 +102,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               type="button"
               onClick={onOpenTelegramModal}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-500/10 text-blue-300 hover:bg-blue-500/20 border border-blue-500/20 transition-colors"
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-500/10 text-blue-300 hover:bg-blue-500/20 border border-blue-500/20 transition-colors cursor-pointer"
             >
               إدارة الجلسة / ربط حساب
             </button>
@@ -105,30 +111,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
             <div className="p-4 rounded-xl bg-[#050608] border border-white/10">
               <span className="text-slate-500 block mb-1">Telegram API ID:</span>
-              <span className="font-mono font-bold text-white">25002565</span>
+              <span className="font-mono font-bold text-white">{settings?.telegram.api_id ?? 25002565}</span>
             </div>
 
             <div className="p-4 rounded-xl bg-[#050608] border border-white/10">
-              <span className="text-slate-500 block mb-1">API HASH:</span>
-              <span className="font-mono font-bold text-slate-400">•••••••••••••••• (محمي)</span>
+              <span className="text-slate-500 block mb-1">حالة الاتصال:</span>
+              <span className={`font-mono font-bold ${settings?.telegram.is_connected ? "text-emerald-400" : "text-amber-400"}`}>
+                {settings?.telegram.is_connected ? (settings.telegram.phone || "متصل") : "غير متصل"}
+              </span>
             </div>
 
             <div className="p-4 rounded-xl bg-[#050608] border border-white/10">
               <span className="text-slate-500 block mb-1">حالة الجلسة الدائمة:</span>
               <span className="font-bold text-emerald-400 flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                محفوظة في Docker Volume
+                محفوظة في التخزين الدائم
               </span>
             </div>
 
             <div className="p-4 rounded-xl bg-[#050608] border border-white/10">
-              <span className="text-slate-500 block mb-1">اسم الجلسة:</span>
-              <span className="font-mono text-blue-300">telegram_userbot.session</span>
+              <span className="text-slate-500 block mb-1">ملف الجلسة المستقل:</span>
+              <span className="font-mono text-blue-300 truncate block">{settings?.telegram.session_name || "userbot.session"}</span>
             </div>
           </div>
         </div>
 
-        {/* Engine Filtering & Rule Settings */}
         <div className="p-6 rounded-2xl bg-[#0a0c10] border border-white/5 space-y-4">
           <div className="flex items-center gap-2 pb-3 border-b border-white/5">
             <Sparkles className="w-4 h-4 text-blue-400" />
@@ -144,7 +151,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </span>
               </div>
               <p className="text-slate-400 leading-relaxed text-[11px]">
-                يكفي وجود <strong className="text-blue-400">كلمة مفتاحية واحدة فقط</strong> في الرسالة لتعتبر مطابقة ويتم تحويلها فوراً لكافة المستلمين النشطين.
+                يكفي وجود <strong className="text-blue-400">كلمة مفتاحية واحدة فقط</strong> في الرسالة لتعتبر مطابقة ويتم تحويلها فوراً لكافة المستلمين النشطين لهذا الحساب.
               </p>
             </div>
 
@@ -160,7 +167,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        {/* Forwarding Engine & Delay Parameters */}
         <div className="p-6 rounded-2xl bg-[#0a0c10] border border-white/5 space-y-4">
           <div className="flex items-center gap-2 pb-3 border-b border-white/5">
             <Clock className="w-4 h-4 text-blue-400" />
@@ -175,7 +181,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="number"
                 step="0.5"
-                min="0.5"
+                min="0"
                 max="10"
                 value={forwardDelay}
                 onChange={(e) => setForwardDelay(parseFloat(e.target.value))}
@@ -205,7 +211,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        {/* System & Timezone */}
         <div className="p-6 rounded-2xl bg-[#0a0c10] border border-white/5 space-y-4">
           <div className="flex items-center gap-2 pb-3 border-b border-white/5">
             <Lock className="w-4 h-4 text-blue-400" />
@@ -248,12 +253,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        {/* Save Button */}
         <div className="flex justify-end">
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-all shadow-lg shadow-emerald-950/30 cursor-pointer disabled:opacity-50 font-bold"
+            className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg text-xs bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-all shadow-lg shadow-emerald-950/30 cursor-pointer disabled:opacity-50 font-bold"
           >
             <Save className="w-4 h-4" />
             <span>حفظ وتطبيق التغييرات</span>

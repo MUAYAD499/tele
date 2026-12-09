@@ -74,9 +74,22 @@ export interface DatabaseSchema {
   dedupKeys: string[];
 }
 
+export interface DBAccountRecord {
+  id: number;
+  label: string;
+  should_run: boolean;
+  created_at: string;
+  data: DatabaseSchema;
+}
+
+export interface MultiAccountDatabaseSchema {
+  version: 2;
+  accounts: DBAccountRecord[];
+}
+
 export class JsonDatabase {
   private dbPath: string;
-  private data: DatabaseSchema;
+  private store: MultiAccountDatabaseSchema;
 
   constructor() {
     const dataDir = path.join(process.cwd(), "data");
@@ -86,13 +99,13 @@ export class JsonDatabase {
       } catch (_) {}
     }
     this.dbPath = path.join(dataDir, "database.json");
-    this.data = this.loadInitialData();
+    this.store = this.loadInitialData();
   }
 
   private normalizeText(text: string): string {
     return text
-      .replace(/[\u064B-\u065F\u0670]/g, "") // remove harakat
-      .replace(/\u0640/g, "") // remove tatweel
+      .replace(/[\u064B-\u065F\u0670]/g, "")
+      .replace(/\u0640/g, "")
       .replace(/[إأآا]/g, "ا")
       .replace(/ى/g, "ي")
       .replace(/ة/g, "ه")
@@ -102,7 +115,7 @@ export class JsonDatabase {
       .toLowerCase();
   }
 
-  private getDefaultData(): DatabaseSchema {
+  private getDefaultAccountData(): DatabaseSchema {
     const initialKws = [
       "يحل",
       "يسوي",
@@ -160,61 +173,218 @@ export class JsonDatabase {
     };
   }
 
-  private loadInitialData(): DatabaseSchema {
+  private hydrateAccountData(partial: Partial<DatabaseSchema> | undefined): DatabaseSchema {
+    const defaults = this.getDefaultAccountData();
+    return {
+      keywords: partial?.keywords || defaults.keywords,
+      recipients: partial?.recipients || defaults.recipients,
+      monitoredGroups: partial?.monitoredGroups || defaults.monitoredGroups,
+      forwardLogs: partial?.forwardLogs || defaults.forwardLogs,
+      settings: { ...defaults.settings, ...(partial?.settings || {}) },
+      metrics: { ...defaults.metrics, ...(partial?.metrics || {}) },
+      dedupKeys: partial?.dedupKeys || []
+    };
+  }
+
+  private loadInitialData(): MultiAccountDatabaseSchema {
     try {
       if (fs.existsSync(this.dbPath)) {
         const raw = fs.readFileSync(this.dbPath, "utf-8");
         const parsed = JSON.parse(raw);
-        const defaults = this.getDefaultData();
-        return {
-          keywords: parsed.keywords || defaults.keywords,
-          recipients: parsed.recipients || defaults.recipients,
-          monitoredGroups: parsed.monitoredGroups || defaults.monitoredGroups,
-          forwardLogs: parsed.forwardLogs || defaults.forwardLogs,
-          settings: { ...defaults.settings, ...(parsed.settings || {}) },
-          metrics: { ...defaults.metrics, ...(parsed.metrics || {}) },
-          dedupKeys: parsed.dedupKeys || []
+
+        // Version 2 multi-account store
+        if (parsed && parsed.version === 2 && Array.isArray(parsed.accounts) && parsed.accounts.length > 0) {
+          const accounts: DBAccountRecord[] = parsed.accounts.map((acc: any, idx: number) => ({
+            id: Number(acc.id) || idx + 1,
+            label: acc.label || `حساب تيليجرام #${Number(acc.id) || idx + 1}`,
+            should_run: acc.should_run !== undefined ? Boolean(acc.should_run) : true,
+            created_at: acc.created_at || new Date().toISOString(),
+            data: this.hydrateAccountData(acc.data)
+          }));
+          return { version: 2, accounts };
+        }
+
+        // Migrate legacy v1 single-account database.json into Account #1
+        const migrated: MultiAccountDatabaseSchema = {
+          version: 2,
+          accounts: [
+            {
+              id: 1,
+              label: "الحساب الرئيسي #1",
+              should_run: true,
+              created_at: new Date().toISOString(),
+              data: this.hydrateAccountData(parsed)
+            }
+          ]
         };
+        this.save(migrated);
+        return migrated;
       }
     } catch (err) {
       console.error("[Database] Error loading existing DB, initializing default:", err);
     }
 
-    const defaultData = this.getDefaultData();
-    this.save(defaultData);
-    return defaultData;
+    const fresh: MultiAccountDatabaseSchema = {
+      version: 2,
+      accounts: [
+        {
+          id: 1,
+          label: "الحساب الرئيسي #1",
+          should_run: true,
+          created_at: new Date().toISOString(),
+          data: this.getDefaultAccountData()
+        }
+      ]
+    };
+    this.save(fresh);
+    return fresh;
   }
 
-  private save(dataToSave?: DatabaseSchema) {
+  private save(storeToSave?: MultiAccountDatabaseSchema) {
     try {
-      const d = dataToSave || this.data;
-      // keep dedupKeys at reasonable size (last 2000)
-      if (d.dedupKeys.length > 2000) {
-        d.dedupKeys = d.dedupKeys.slice(-2000);
+      const s = storeToSave || this.store;
+      for (const acc of s.accounts) {
+        if (acc.data.dedupKeys.length > 2000) {
+          acc.data.dedupKeys = acc.data.dedupKeys.slice(-2000);
+        }
+        if (acc.data.forwardLogs.length > 1000) {
+          acc.data.forwardLogs = acc.data.forwardLogs.slice(0, 1000);
+        }
       }
-      // keep forwardLogs at last 1000
-      if (d.forwardLogs.length > 1000) {
-        d.forwardLogs = d.forwardLogs.slice(0, 1000);
-      }
-      fs.writeFileSync(this.dbPath, JSON.stringify(d, null, 2), "utf-8");
+      fs.writeFileSync(this.dbPath, JSON.stringify(s, null, 2), "utf-8");
     } catch (err) {
       console.error("[Database] Failed to write database.json:", err);
     }
   }
 
-  // --- Keywords ---
-  public getKeywords(): DBKeyword[] {
-    return this.data.keywords;
+  // --- Account Management ---
+  public getDefaultAccountId(): number {
+    return this.store.accounts[0]?.id ?? 1;
   }
 
-  public addKeyword(keyword: string): DBKeyword {
+  public getAccountIds(): number[] {
+    return this.store.accounts.map((a) => a.id);
+  }
+
+  public getAccountRecords(): DBAccountRecord[] {
+    return this.store.accounts;
+  }
+
+  public getAccountRecord(accountId?: number): DBAccountRecord {
+    const targetId = accountId ?? this.getDefaultAccountId();
+    let rec = this.store.accounts.find((a) => a.id === targetId);
+    if (!rec) {
+      rec = this.store.accounts[0];
+    }
+    if (!rec) {
+      rec = {
+        id: 1,
+        label: "الحساب الرئيسي #1",
+        should_run: true,
+        created_at: new Date().toISOString(),
+        data: this.getDefaultAccountData()
+      };
+      this.store.accounts.push(rec);
+      this.save();
+    }
+    return rec;
+  }
+
+  public hasAccount(accountId: number): boolean {
+    return this.store.accounts.some((a) => a.id === accountId);
+  }
+
+  public createAccount(label?: string, cloneFromAccountId?: number): DBAccountRecord {
+    const nextId =
+      this.store.accounts.length > 0
+        ? Math.max(...this.store.accounts.map((a) => a.id)) + 1
+        : 1;
+
+    let data = this.getDefaultAccountData();
+    if (cloneFromAccountId && this.hasAccount(cloneFromAccountId)) {
+      const source = this.getAccountRecord(cloneFromAccountId).data;
+      const now = new Date().toISOString();
+      data = {
+        ...this.getDefaultAccountData(),
+        keywords: source.keywords.map((k, idx) => ({
+          ...k,
+          id: idx + 1,
+          matched_count: 0,
+          created_at: now
+        })),
+        recipients: source.recipients.map((r, idx) => ({
+          ...r,
+          id: idx + 1,
+          forwarded_count: 0,
+          last_forward_at: null,
+          created_at: now
+        })),
+        settings: { ...source.settings }
+      };
+    }
+
+    const newRecord: DBAccountRecord = {
+      id: nextId,
+      label: (label && label.trim()) || `حساب تيليجرام #${nextId}`,
+      should_run: true,
+      created_at: new Date().toISOString(),
+      data
+    };
+
+    this.store.accounts.push(newRecord);
+    this.save();
+    return newRecord;
+  }
+
+  public updateAccountLabel(accountId: number, label: string): DBAccountRecord | null {
+    const rec = this.store.accounts.find((a) => a.id === accountId);
+    if (!rec) return null;
+    if (label && label.trim()) {
+      rec.label = label.trim();
+      this.save();
+    }
+    return rec;
+  }
+
+  public setAccountShouldRun(accountId: number, shouldRun: boolean) {
+    const rec = this.store.accounts.find((a) => a.id === accountId);
+    if (rec) {
+      rec.should_run = shouldRun;
+      this.save();
+    }
+  }
+
+  public deleteAccount(accountId: number): { success: boolean; error?: string } {
+    if (this.store.accounts.length <= 1) {
+      return { success: false, error: "لا يمكن حذف الحساب الوحيد المتبقي. يمكنك فصل جلسة الحساب أو إضافة حساب جديد أولاً." };
+    }
+    const idx = this.store.accounts.findIndex((a) => a.id === accountId);
+    if (idx === -1) {
+      return { success: false, error: "الحساب غير موجود" };
+    }
+    this.store.accounts.splice(idx, 1);
+    this.save();
+    return { success: true };
+  }
+
+  private getData(accountId?: number): DatabaseSchema {
+    return this.getAccountRecord(accountId).data;
+  }
+
+  // --- Keywords ---
+  public getKeywords(accountId?: number): DBKeyword[] {
+    return this.getData(accountId).keywords;
+  }
+
+  public addKeyword(keyword: string, accountId?: number): DBKeyword {
+    const data = this.getData(accountId);
     const clean = keyword.trim();
-    const existing = this.data.keywords.find(
+    const existing = data.keywords.find(
       (k) => k.keyword.toLowerCase() === clean.toLowerCase()
     );
     if (existing) return existing;
 
-    const newId = this.data.keywords.length > 0 ? Math.max(...this.data.keywords.map((k) => k.id)) + 1 : 1;
+    const newId = data.keywords.length > 0 ? Math.max(...data.keywords.map((k) => k.id)) + 1 : 1;
     const item: DBKeyword = {
       id: newId,
       keyword: clean,
@@ -223,13 +393,14 @@ export class JsonDatabase {
       matched_count: 0,
       created_at: new Date().toISOString()
     };
-    this.data.keywords.push(item);
+    data.keywords.push(item);
     this.save();
     return item;
   }
 
-  public updateKeyword(id: number, updates: Partial<DBKeyword>): DBKeyword | null {
-    const kw = this.data.keywords.find((k) => k.id === id);
+  public updateKeyword(id: number, updates: Partial<DBKeyword>, accountId?: number): DBKeyword | null {
+    const data = this.getData(accountId);
+    const kw = data.keywords.find((k) => k.id === id);
     if (!kw) return null;
     if (updates.keyword !== undefined) {
       kw.keyword = updates.keyword.trim();
@@ -241,16 +412,18 @@ export class JsonDatabase {
     return kw;
   }
 
-  public deleteKeyword(id: number): boolean {
-    const idx = this.data.keywords.findIndex((k) => k.id === id);
+  public deleteKeyword(id: number, accountId?: number): boolean {
+    const data = this.getData(accountId);
+    const idx = data.keywords.findIndex((k) => k.id === id);
     if (idx === -1) return false;
-    this.data.keywords.splice(idx, 1);
+    data.keywords.splice(idx, 1);
     this.save();
     return true;
   }
 
-  public incrementKeywordMatch(keywordStr: string) {
-    const kw = this.data.keywords.find(
+  public incrementKeywordMatch(keywordStr: string, accountId?: number) {
+    const data = this.getData(accountId);
+    const kw = data.keywords.find(
       (k) => k.keyword.toLowerCase() === keywordStr.toLowerCase() || k.normalized_keyword === this.normalizeText(keywordStr)
     );
     if (kw) {
@@ -260,20 +433,21 @@ export class JsonDatabase {
   }
 
   // --- Recipients ---
-  public getRecipients(): DBRecipient[] {
-    return this.data.recipients;
+  public getRecipients(accountId?: number): DBRecipient[] {
+    return this.getData(accountId).recipients;
   }
 
-  public addRecipient(username: string): DBRecipient {
+  public addRecipient(username: string, accountId?: number): DBRecipient {
+    const data = this.getData(accountId);
     let clean = username.trim();
     if (!clean.startsWith("@")) clean = `@${clean}`;
 
-    const existing = this.data.recipients.find(
+    const existing = data.recipients.find(
       (r) => r.username.toLowerCase() === clean.toLowerCase()
     );
     if (existing) return existing;
 
-    const newId = this.data.recipients.length > 0 ? Math.max(...this.data.recipients.map((r) => r.id)) + 1 : 1;
+    const newId = data.recipients.length > 0 ? Math.max(...data.recipients.map((r) => r.id)) + 1 : 1;
     const item: DBRecipient = {
       id: newId,
       username: clean,
@@ -282,13 +456,14 @@ export class JsonDatabase {
       last_forward_at: null,
       created_at: new Date().toISOString()
     };
-    this.data.recipients.push(item);
+    data.recipients.push(item);
     this.save();
     return item;
   }
 
-  public updateRecipient(id: number, updates: Partial<DBRecipient>): DBRecipient | null {
-    const rec = this.data.recipients.find((r) => r.id === id);
+  public updateRecipient(id: number, updates: Partial<DBRecipient>, accountId?: number): DBRecipient | null {
+    const data = this.getData(accountId);
+    const rec = data.recipients.find((r) => r.id === id);
     if (!rec) return null;
     if (updates.username !== undefined) {
       let u = updates.username.trim();
@@ -302,37 +477,44 @@ export class JsonDatabase {
     return rec;
   }
 
-  public deleteRecipient(id: number): boolean {
-    const idx = this.data.recipients.findIndex((r) => r.id === id);
+  public deleteRecipient(id: number, accountId?: number): boolean {
+    const data = this.getData(accountId);
+    const idx = data.recipients.findIndex((r) => r.id === id);
     if (idx === -1) return false;
-    this.data.recipients.splice(idx, 1);
+    data.recipients.splice(idx, 1);
     this.save();
     return true;
   }
 
-  public recordForwardSuccess(username: string) {
+  public recordForwardSuccess(username: string, accountId?: number) {
+    const data = this.getData(accountId);
     const clean = username.startsWith("@") ? username : `@${username}`;
-    const rec = this.data.recipients.find((r) => r.username.toLowerCase() === clean.toLowerCase());
+    const rec = data.recipients.find((r) => r.username.toLowerCase() === clean.toLowerCase());
     if (rec) {
       rec.forwarded_count += 1;
       rec.last_forward_at = new Date().toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     }
-    this.data.metrics.total_forwards_successful += 1;
+    data.metrics.total_forwards_successful += 1;
     this.save();
   }
 
-  public recordForwardFailure() {
-    this.data.metrics.total_forwards_failed += 1;
+  public recordForwardFailure(accountId?: number) {
+    const data = this.getData(accountId);
+    data.metrics.total_forwards_failed += 1;
     this.save();
   }
 
   // --- Monitored Groups ---
-  public getMonitoredGroups(): DBMonitoredGroup[] {
-    return this.data.monitoredGroups;
+  public getMonitoredGroups(accountId?: number): DBMonitoredGroup[] {
+    return this.getData(accountId).monitoredGroups;
   }
 
-  public syncMonitoredGroups(dialogGroups: Array<{ chatId: number; title: string; username: string | null; membersCount: number }>): DBMonitoredGroup[] {
-    const currentMap = new Map(this.data.monitoredGroups.map((g) => [g.chat_id, g]));
+  public syncMonitoredGroups(
+    dialogGroups: Array<{ chatId: number; title: string; username: string | null; membersCount: number }>,
+    accountId?: number
+  ): DBMonitoredGroup[] {
+    const data = this.getData(accountId);
+    const currentMap = new Map(data.monitoredGroups.map((g) => [g.chat_id, g]));
     const updated: DBMonitoredGroup[] = [];
 
     dialogGroups.forEach((dg, idx) => {
@@ -359,27 +541,29 @@ export class JsonDatabase {
       }
     });
 
-    this.data.monitoredGroups = updated;
+    data.monitoredGroups = updated;
     this.save();
-    return this.data.monitoredGroups;
+    return data.monitoredGroups;
   }
 
-  public updateGroup(id: number, updates: Partial<DBMonitoredGroup>): DBMonitoredGroup | null {
-    const grp = this.data.monitoredGroups.find((g) => g.id === id);
+  public updateGroup(id: number, updates: Partial<DBMonitoredGroup>, accountId?: number): DBMonitoredGroup | null {
+    const data = this.getData(accountId);
+    const grp = data.monitoredGroups.find((g) => g.id === id);
     if (!grp) return null;
     if (updates.is_monitored !== undefined) grp.is_monitored = updates.is_monitored;
     this.save();
     return grp;
   }
 
-  public recordGroupMessage(chatId: number, chatTitle: string, matched: boolean) {
-    this.data.metrics.total_messages_monitored += 1;
+  public recordGroupMessage(chatId: number, chatTitle: string, matched: boolean, accountId?: number) {
+    const data = this.getData(accountId);
+    data.metrics.total_messages_monitored += 1;
     if (matched) {
-      this.data.metrics.total_messages_matched += 1;
+      data.metrics.total_messages_matched += 1;
     }
 
     const chatIdStr = String(chatId);
-    let grp = this.data.monitoredGroups.find((g) => String(g.chat_id) === chatIdStr || String(g.chat_id).endsWith(chatIdStr.replace(/^-100|-/, "")));
+    let grp = data.monitoredGroups.find((g) => String(g.chat_id) === chatIdStr || String(g.chat_id).endsWith(chatIdStr.replace(/^-100|-/, "")));
     const nowIso = new Date().toISOString();
     const nowStr = new Date().toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     if (grp) {
@@ -392,7 +576,7 @@ export class JsonDatabase {
       }
     } else {
       grp = {
-        id: this.data.monitoredGroups.length + 1,
+        id: data.monitoredGroups.length + 1,
         chat_id: chatId,
         title: chatTitle && chatTitle !== "مجموعة تيليجرام" ? chatTitle : "مجموعة تيليجرام",
         username: null,
@@ -404,14 +588,15 @@ export class JsonDatabase {
         last_activity: nowStr,
         last_activity_at: nowIso,
       };
-      this.data.monitoredGroups.push(grp);
+      data.monitoredGroups.push(grp);
     }
     this.save();
   }
 
-  public recordGroupForward(chatId: number) {
+  public recordGroupForward(chatId: number, accountId?: number) {
+    const data = this.getData(accountId);
     const chatIdStr = String(chatId);
-    const grp = this.data.monitoredGroups.find((g) => String(g.chat_id) === chatIdStr || String(g.chat_id).endsWith(chatIdStr.replace(/^-100|-/, "")));
+    const grp = data.monitoredGroups.find((g) => String(g.chat_id) === chatIdStr || String(g.chat_id).endsWith(chatIdStr.replace(/^-100|-/, "")));
     if (grp) {
       grp.forwarded_count = (grp.forwarded_count || 0) + 1;
       this.save();
@@ -419,12 +604,13 @@ export class JsonDatabase {
   }
 
   // --- Forward Logs ---
-  public getForwardLogs(): DBForwardLog[] {
-    return this.data.forwardLogs;
+  public getForwardLogs(accountId?: number): DBForwardLog[] {
+    return this.getData(accountId).forwardLogs;
   }
 
-  public addForwardLog(log: Omit<DBForwardLog, "id" | "timestamp">): DBForwardLog {
-    const newId = this.data.forwardLogs.length > 0 ? this.data.forwardLogs[0].id + 1 : 1;
+  public addForwardLog(log: Omit<DBForwardLog, "id" | "timestamp">, accountId?: number): DBForwardLog {
+    const data = this.getData(accountId);
+    const newId = data.forwardLogs.length > 0 ? data.forwardLogs[0].id + 1 : 1;
     const now = new Date();
     const timestamp = now.toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
@@ -433,40 +619,43 @@ export class JsonDatabase {
       timestamp,
       ...log
     };
-    this.data.forwardLogs.unshift(newLog);
+    data.forwardLogs.unshift(newLog);
     this.save();
     return newLog;
   }
 
-  public clearLogs() {
-    this.data.forwardLogs = [];
+  public clearLogs(accountId?: number) {
+    const data = this.getData(accountId);
+    data.forwardLogs = [];
     this.save();
   }
 
   // --- Settings ---
-  public getSettings(): DBSettings {
-    return this.data.settings;
+  public getSettings(accountId?: number): DBSettings {
+    return this.getData(accountId).settings;
   }
 
-  public updateSettings(updates: Partial<DBSettings>): DBSettings {
-    this.data.settings = { ...this.data.settings, ...updates };
+  public updateSettings(updates: Partial<DBSettings>, accountId?: number): DBSettings {
+    const data = this.getData(accountId);
+    data.settings = { ...data.settings, ...updates };
     this.save();
-    return this.data.settings;
+    return data.settings;
   }
 
   // --- Metrics ---
-  public getMetrics(): DBMetrics {
-    return this.data.metrics;
+  public getMetrics(accountId?: number): DBMetrics {
+    return this.getData(accountId).metrics;
   }
 
   // --- Deduplication ---
-  public isDuplicate(key: string): boolean {
-    return this.data.dedupKeys.includes(key);
+  public isDuplicate(key: string, accountId?: number): boolean {
+    return this.getData(accountId).dedupKeys.includes(key);
   }
 
-  public addDedupKey(key: string) {
-    if (!this.data.dedupKeys.includes(key)) {
-      this.data.dedupKeys.push(key);
+  public addDedupKey(key: string, accountId?: number) {
+    const data = this.getData(accountId);
+    if (!data.dedupKeys.includes(key)) {
+      data.dedupKeys.push(key);
       this.save();
     }
   }

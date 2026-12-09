@@ -1,35 +1,44 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
-from typing import Dict, Any
 
 from backend.app.database import get_db
 from backend.app.api.auth import get_current_user
+from backend.app.api.dependencies import get_account_id
 from backend.app.config import settings
 from backend.app.models.settings import SystemSetting
 from backend.app.schemas.schemas import SettingsUpdate
-from backend.app.services.telegram_client import telegram_service
+from backend.app.services.telegram_client import telegram_manager
 
 router = APIRouter(prefix="/api/settings", tags=["Settings"])
 
 
 @router.get("")
 async def get_settings(
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
-    delay_s = db.query(SystemSetting).filter(SystemSetting.key == "FORWARD_DELAY").first()
-    mode_s = db.query(SystemSetting).filter(SystemSetting.key == "MONITOR_MODE").first()
-    tz_s = db.query(SystemSetting).filter(SystemSetting.key == "TIMEZONE").first()
-    lvl_s = db.query(SystemSetting).filter(SystemSetting.key == "LOG_LEVEL").first()
-    retries_s = db.query(SystemSetting).filter(SystemSetting.key == "MAX_RETRY_ATTEMPTS").first()
+    svc = telegram_manager.get_service(account_id)
+
+    def _get(key: str):
+        return db.query(SystemSetting).filter(
+            SystemSetting.account_id == account_id,
+            SystemSetting.key == key
+        ).first()
+
+    delay_s = _get("FORWARD_DELAY")
+    mode_s = _get("MONITOR_MODE")
+    tz_s = _get("TIMEZONE")
+    lvl_s = _get("LOG_LEVEL")
+    retries_s = _get("MAX_RETRY_ATTEMPTS")
 
     return {
         "telegram": {
-            "api_id": settings.TELEGRAM_API_ID,  # Public App ID only
-            "phone": settings.TELEGRAM_PHONE or (telegram_service.me_info.get("phone") if telegram_service.me_info else None),
-            "is_connected": bool(telegram_service.client and telegram_service.client.is_connected()),
-            "status": telegram_service.status,
-            "session_name": settings.TELEGRAM_SESSION_NAME
+            "api_id": settings.TELEGRAM_API_ID,
+            "phone": (svc.me_info.get("phone") if svc.me_info else None) or "",
+            "is_connected": bool(svc.client and svc.client.is_connected()),
+            "status": svc.status,
+            "session_name": f"{svc.session_name}.session"
         },
         "filtering": {
             "matching_rule": "يكفي وجود كلمة مفتاحية واحدة فقط (ANY Keyword)",
@@ -57,49 +66,29 @@ async def get_settings(
 @router.put("")
 async def update_settings(
     payload: SettingsUpdate,
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
-    if payload.forward_delay is not None:
-        s = db.query(SystemSetting).filter(SystemSetting.key == "FORWARD_DELAY").first()
+    updates = {
+        "FORWARD_DELAY": str(payload.forward_delay) if payload.forward_delay is not None else None,
+        "MAX_RETRY_ATTEMPTS": str(payload.retry_attempts) if payload.retry_attempts is not None else None,
+        "MONITOR_MODE": payload.monitor_mode,
+        "TIMEZONE": payload.timezone,
+        "LOG_LEVEL": payload.log_level,
+    }
+    for key, val in updates.items():
+        if val is None:
+            continue
+        s = db.query(SystemSetting).filter(
+            SystemSetting.account_id == account_id,
+            SystemSetting.key == key
+        ).first()
         if not s:
-            s = SystemSetting(key="FORWARD_DELAY", value=str(payload.forward_delay))
-            db.add(s)
+            db.add(SystemSetting(account_id=account_id, key=key, value=val))
         else:
-            s.value = str(payload.forward_delay)
-
-    if payload.retry_attempts is not None:
-        s = db.query(SystemSetting).filter(SystemSetting.key == "MAX_RETRY_ATTEMPTS").first()
-        if not s:
-            s = SystemSetting(key="MAX_RETRY_ATTEMPTS", value=str(payload.retry_attempts))
-            db.add(s)
-        else:
-            s.value = str(payload.retry_attempts)
-
-    if payload.monitor_mode is not None:
-        s = db.query(SystemSetting).filter(SystemSetting.key == "MONITOR_MODE").first()
-        if not s:
-            s = SystemSetting(key="MONITOR_MODE", value=payload.monitor_mode)
-            db.add(s)
-        else:
-            s.value = payload.monitor_mode
-
-    if payload.timezone is not None:
-        s = db.query(SystemSetting).filter(SystemSetting.key == "TIMEZONE").first()
-        if not s:
-            s = SystemSetting(key="TIMEZONE", value=payload.timezone)
-            db.add(s)
-        else:
-            s.value = payload.timezone
-
-    if payload.log_level is not None:
-        s = db.query(SystemSetting).filter(SystemSetting.key == "LOG_LEVEL").first()
-        if not s:
-            s = SystemSetting(key="LOG_LEVEL", value=payload.log_level)
-            db.add(s)
-        else:
-            s.value = payload.log_level
+            s.value = val
 
     db.commit()
-    telegram_service.refresh_cache()
+    telegram_manager.get_service(account_id).refresh_cache()
     return {"success": True, "message": "تم تحديث الإعدادات بنجاح"}

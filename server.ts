@@ -1,11 +1,54 @@
 import express, { Request, Response } from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { telegramService } from "./src/server/telegramService";
+import { telegramManager } from "./src/server/telegramService";
 import { db } from "./src/server/database";
 import { ArabicNormalizerTS, KeywordMatcherTS } from "./src/server/matcher";
 
 export { ArabicNormalizerTS, KeywordMatcherTS };
+
+function resolveAccountId(req: Request): number {
+  const raw =
+    req.headers["x-account-id"] ??
+    req.query.account_id ??
+    (req.body && typeof req.body === "object" ? req.body.account_id : undefined);
+
+  if (raw !== undefined && raw !== null && raw !== "") {
+    const parsed = Number(raw);
+    if (!Number.isNaN(parsed) && db.hasAccount(parsed)) {
+      return parsed;
+    }
+  }
+  return db.getDefaultAccountId();
+}
+
+function buildAccountSummary(accountId: number) {
+  const rec = db.getAccountRecord(accountId);
+  const tg = telegramManager.getService(accountId);
+  const metrics = db.getMetrics(accountId);
+  const keywords = db.getKeywords(accountId);
+  const recipients = db.getRecipients(accountId);
+  const groups = db.getMonitoredGroups(accountId);
+  const settings = db.getSettings(accountId);
+  const sessionExists = tg.hasSession() || tg.isConnected;
+
+  return {
+    id: rec.id,
+    label: rec.label,
+    status: tg.isConnected && tg.isRunning ? "RUNNING" : tg.lastError && !tg.isConnected ? "ERROR" : "STOPPED",
+    is_connected: tg.isConnected,
+    is_running: tg.isRunning,
+    session_exists: sessionExists,
+    account: tg.account || tg.getCachedAccountProfile(),
+    monitor_mode: settings.monitor_mode,
+    active_keywords_count: keywords.filter((k) => k.enabled).length,
+    active_recipients_count: recipients.filter((r) => r.enabled).length,
+    monitored_groups_count: groups.filter((g) => g.is_monitored).length,
+    total_forwards_successful: metrics.total_forwards_successful,
+    last_error: tg.lastError,
+    created_at: rec.created_at,
+  };
+}
 
 async function startServer() {
   const app = express();
@@ -13,14 +56,14 @@ async function startServer() {
 
   app.use(express.json());
 
-  // Connect real-time incoming MTProto message handler
-  telegramService.setOnIncomingMessage(async (data) => {
-    if (!telegramService.isRunning) return;
+  // Connect real-time incoming MTProto message handler (Account-Isolated)
+  telegramManager.setOnIncomingMessage(async (data) => {
+    const accountId = data.accountId;
+    const tg = telegramManager.getService(accountId);
+    if (!tg.isRunning) return;
 
-    const settings = db.getSettings();
-
-    // Group filtering: check monitor mode
-    const groups = db.getMonitoredGroups();
+    const settings = db.getSettings(accountId);
+    const groups = db.getMonitoredGroups(accountId);
     const chatIdStr = String(data.chatId);
     const bareChatId = chatIdStr.replace(/^-100|-/, "");
     const grp = groups.find((g) => {
@@ -33,120 +76,93 @@ async function startServer() {
       data.chatTitle = grp.title;
     }
 
-    // Monitoring Mode rules:
-    // 1. In SELECTED mode: only monitored groups (is_monitored === true) are processed.
-    // 2. In ALL mode: all groups are monitored EXCEPT those explicitly disabled (is_monitored === false).
     if (settings.monitor_mode === "SELECTED") {
       if (!grp || !grp.is_monitored) {
-        console.log(`[Telegram Userbot] Skipped unmonitored group (Mode: SELECTED): ${data.chatTitle}`);
+        console.log(`[Account #${accountId}] Skipped unmonitored group (Mode: SELECTED): ${data.chatTitle}`);
         return;
       }
     } else {
-      // Mode: ALL
       if (grp && grp.is_monitored === false) {
-        console.log(`[Telegram Userbot] Skipped disabled group (Mode: ALL): ${data.chatTitle}`);
+        console.log(`[Account #${accountId}] Skipped disabled group (Mode: ALL): ${data.chatTitle}`);
         return;
       }
     }
 
-    const keywords = db.getKeywords();
+    const keywords = db.getKeywords(accountId);
     const activeKws = keywords.filter((k) => k.enabled).map((k) => k.keyword);
     const matchResult = KeywordMatcherTS.matchMessage(data.text, activeKws);
 
-    // Record incoming message for group & metrics
-    db.recordGroupMessage(data.chatId, data.chatTitle, matchResult.isMatch);
+    db.recordGroupMessage(data.chatId, data.chatTitle, matchResult.isMatch, accountId);
 
-    console.log(`[Keyword Matcher Evaluation]`);
-    console.log(`  Group: "${data.chatTitle}" (Chat ID: ${data.chatId})`);
-    console.log(`  Sender: "${data.senderName}" (${data.senderUsername || "No username"}) [Outgoing: ${data.isOutgoing}]`);
-    console.log(`  Text: "${data.text.slice(0, 100)}"`);
-    console.log(`  Active Keywords (${activeKws.length}): [${activeKws.slice(0, 10).join(", ")}${activeKws.length > 10 ? "..." : ""}]`);
-    console.log(`  Matched: [${matchResult.matched.join(", ")}]`);
-    console.log(`  Match Status: ${matchResult.isMatch ? "TRUE -> FORWARDING" : "FALSE -> IGNORED"}`);
+    console.log(`[Account #${accountId} Keyword Evaluation] Group: "${data.chatTitle}" | Sender: "${data.senderName}" | Match: ${matchResult.isMatch} [${matchResult.matched.join(", ")}]`);
 
     if (!matchResult.isMatch) return;
 
-    // Increment keyword match counters in persistent database
     matchResult.matched.forEach((kw) => {
-      db.incrementKeywordMatch(kw);
+      db.incrementKeywordMatch(kw, accountId);
     });
 
-    const activeRecipients = db.getRecipients().filter((r) => r.enabled);
+    const activeRecipients = db.getRecipients(accountId).filter((r) => r.enabled);
     if (activeRecipients.length === 0) {
-      console.warn(`[Telegram Userbot] Message matched keywords [${matchResult.matched.join(", ")}] but no active recipients are enabled.`);
+      console.warn(`[Account #${accountId}] Message matched [${matchResult.matched.join(", ")}] but no active recipients enabled.`);
     }
 
     for (const rec of activeRecipients) {
-      const dedupKey = `${data.chatId}:${data.messageId}:${rec.username}`;
-      if (db.isDuplicate(dedupKey)) {
-        console.log(`[Telegram Userbot] Skipping duplicate message #${data.messageId} for ${rec.username}`);
+      const dedupKey = `${accountId}:${data.chatId}:${data.messageId}:${rec.username}`;
+      if (db.isDuplicate(dedupKey, accountId)) {
         continue;
       }
 
-      db.addDedupKey(dedupKey);
+      db.addDedupKey(dedupKey, accountId);
 
-      // Perform native MTProto forwarding preserving media, text, captions
-      const forwardRes = await telegramService.forwardMessage(rec.username, data.chatId, data.messageId, data.rawMessage);
-
+      const forwardRes = await tg.forwardMessage(rec.username, data.chatId, data.messageId, data.rawMessage);
       const status = forwardRes.success
         ? "FORWARDED"
         : forwardRes.error === "FLOOD_WAIT"
         ? "FLOOD_WAIT"
         : "FAILED";
 
-      db.addForwardLog({
-        group_title: data.chatTitle,
-        group_id: data.chatId,
-        sender_name: data.senderName,
-        matched_keywords: matchResult.matched.join(","),
-        recipient: rec.username,
-        status: status as any,
-        message_id: data.messageId,
-        details: forwardRes.error,
-        text_snippet: data.text.slice(0, 120),
-      });
+      db.addForwardLog(
+        {
+          group_title: data.chatTitle,
+          group_id: data.chatId,
+          sender_name: data.senderName,
+          matched_keywords: matchResult.matched.join(","),
+          recipient: rec.username,
+          status: status as any,
+          message_id: data.messageId,
+          details: forwardRes.error,
+          text_snippet: data.text.slice(0, 120),
+        },
+        accountId
+      );
 
       if (forwardRes.success) {
-        db.recordForwardSuccess(rec.username);
-        db.recordGroupForward(data.chatId);
-        console.log(`[Telegram Userbot] Real forward completed to ${rec.username} for message #${data.messageId}`);
+        db.recordForwardSuccess(rec.username, accountId);
+        db.recordGroupForward(data.chatId, accountId);
       } else {
-        db.recordForwardFailure();
-        console.error(`[Telegram Userbot] Forward failed to ${rec.username}: ${forwardRes.error}`);
+        db.recordForwardFailure(accountId);
       }
 
-      // Rate limiting / delay between forwards to avoid FloodWait
       if (settings.forward_delay > 0) {
         await new Promise((resolve) => setTimeout(resolve, settings.forward_delay * 1000));
       }
     }
   });
 
-  // Attempt auto-connect with saved session if exists
-  telegramService.autoConnect().then(async (connected) => {
-    if (connected && telegramService.account) {
-      console.log(`[Telegram Userbot] Auto-connected successfully as @${telegramService.account.username || telegramService.account.first_name}`);
-      // Sync groups from live dialogs
-      try {
-        const dialogGroups = await telegramService.getDialogGroups();
-        if (dialogGroups.length > 0) {
-          db.syncMonitoredGroups(dialogGroups);
-        }
-      } catch (err) {
-        console.error("[Telegram] Auto group sync error:", err);
-      }
-    } else {
-      console.log("[Telegram Userbot] Ready for user authentication via Dashboard.");
-    }
+  // Auto-connect all saved Telegram accounts concurrently on boot
+  telegramManager.autoConnectAll(db.getAccountIds()).catch((err) => {
+    console.error("[TelegramManager] Boot autoConnectAll error:", err);
   });
 
   // Health check & Keep-Alive for UptimeRobot / Render 24/7
   const healthHandler = (_req: Request, res: Response) => {
     res.json({
       status: "ok",
-      service: "telegram-userbot",
-      is_connected: telegramService.isConnected,
-      is_running: telegramService.isRunning,
+      service: "telegram-userbot-multi",
+      accounts_count: db.getAccountIds().length,
+      is_connected: telegramManager.anyConnected(),
+      is_running: telegramManager.anyRunning(),
       time: new Date().toISOString()
     });
   };
@@ -156,22 +172,15 @@ async function startServer() {
   app.get("/api/health", healthHandler);
   app.head("/api/health", (_req: Request, res: Response) => res.status(200).end());
 
-  // 24/7 Auto-Reconnect interval
+  // 24/7 Auto-Reconnect interval across ALL accounts
   setInterval(async () => {
-    if (telegramService.isRunning && (!telegramService.isConnected || !telegramService.client)) {
-      console.log("[Auto-Reconnect] Telegram disconnected while in RUNNING mode. Reconnecting automatically...");
-      try {
-        await telegramService.autoConnect();
-      } catch (e) {
-        console.error("[Auto-Reconnect] Failed auto-reconnect:", e);
-      }
-    }
+    await telegramManager.reconnectRunningAccounts(db.getAccountIds());
   }, 60000);
 
   // Auth Endpoints
   app.post("/api/auth/login", (req: Request, res: Response) => {
     const { username, password } = req.body;
-    const settings = db.getSettings();
+    const settings = db.getSettings(db.getDefaultAccountId());
     if (username === settings.dashboard_username && (password === "change-this-password" || password === "admin" || password === "admin123")) {
       res.json({
         access_token: "jwt-token-telegram-userbot-admin",
@@ -187,74 +196,191 @@ async function startServer() {
     res.json({
       access_token: "jwt-token-telegram-userbot-admin",
       token_type: "bearer",
-      user: db.getSettings().dashboard_username
+      user: db.getSettings(db.getDefaultAccountId()).dashboard_username
     });
   });
 
   app.get("/api/auth/me", (_req: Request, res: Response) => {
-    res.json({ username: db.getSettings().dashboard_username, authenticated: true });
+    res.json({ username: db.getSettings(db.getDefaultAccountId()).dashboard_username, authenticated: true });
   });
 
-  // System Status & Controls
-  app.get("/api/system/status", (_req: Request, res: Response) => {
-    const sessionExists = telegramService.hasSession();
-    const settings = db.getSettings();
+  // ------------------------------------------------------------------
+  // Multi-Account Management Endpoints
+  // ------------------------------------------------------------------
+  app.get("/api/accounts", (_req: Request, res: Response) => {
+    const summaries = db.getAccountIds().map((id) => buildAccountSummary(id));
+    res.json(summaries);
+  });
+
+  app.post("/api/accounts", (req: Request, res: Response) => {
+    const { label, clone_from_account_id } = req.body || {};
+    const created = db.createAccount(
+      label,
+      clone_from_account_id ? Number(clone_from_account_id) : undefined
+    );
+    // Ensure manager initializes isolated service instance
+    telegramManager.getService(created.id);
+    res.status(201).json({
+      success: true,
+      account: buildAccountSummary(created.id),
+    });
+  });
+
+  const handleRenameAccount = (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const { label } = req.body || {};
+    if (!label || !String(label).trim()) {
+      return res.status(400).json({ error: "اسم الحساب مطلوب" });
+    }
+    const updated = db.updateAccountLabel(id, String(label));
+    if (!updated) {
+      return res.status(404).json({ error: "الحساب غير موجود" });
+    }
+    res.json({ success: true, account: buildAccountSummary(id) });
+  };
+  app.patch("/api/accounts/:id", handleRenameAccount);
+  app.put("/api/accounts/:id", handleRenameAccount);
+
+  app.delete("/api/accounts/:id", (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!db.hasAccount(id)) {
+      return res.status(404).json({ error: "الحساب غير موجود" });
+    }
+    const delRes = db.deleteAccount(id);
+    if (!delRes.success) {
+      return res.status(400).json({ error: delRes.error });
+    }
+    telegramManager.removeService(id);
+    res.json({ success: true, message: "تم حذف الحساب وجلسته بنجاح" });
+  });
+
+  app.post("/api/accounts/:id/disconnect", (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!db.hasAccount(id)) {
+      return res.status(404).json({ error: "الحساب غير موجود" });
+    }
+    const tg = telegramManager.getService(id);
+    tg.clearSession();
+    db.setAccountShouldRun(id, false);
+    res.json({ success: true, message: "تم فصل جلسة تيليجرام لهذا الحساب مع الاحتفاظ بإعداداته", account: buildAccountSummary(id) });
+  });
+
+  app.post("/api/accounts/:id/start", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!db.hasAccount(id)) return res.status(404).json({ error: "الحساب غير موجود" });
+    const tg = telegramManager.getService(id);
+    if (!tg.isConnected) {
+      const connected = await tg.autoConnect();
+      if (!connected) {
+        return res.status(400).json({ success: false, status: "NEEDS_AUTH", error: "يجب تسجيل الدخول وربط حساب تيليجرام أولاً." });
+      }
+    }
+    tg.isRunning = true;
+    db.setAccountShouldRun(id, true);
+    res.json({ success: true, status: "RUNNING", message: "تم تشغيل المراقبة لهذا الحساب", account: buildAccountSummary(id) });
+  });
+
+  app.post("/api/accounts/:id/stop", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!db.hasAccount(id)) return res.status(404).json({ error: "الحساب غير موجود" });
+    const tg = telegramManager.getService(id);
+    await tg.pauseOnly();
+    res.json({ success: true, status: "STOPPED", message: "تم إيقاف المراقبة لهذا الحساب", account: buildAccountSummary(id) });
+  });
+
+  app.post("/api/accounts/:id/restart", async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!db.hasAccount(id)) return res.status(404).json({ error: "الحساب غير موجود" });
+    const tg = telegramManager.getService(id);
+    try {
+      db.setAccountShouldRun(id, true);
+      const ok = await tg.autoConnect();
+      if (!ok) {
+        return res.status(400).json({ success: false, status: "NEEDS_AUTH", error: "الحساب غير موثّق بعد" });
+      }
+      tg.isRunning = true;
+      res.json({ success: true, status: "RUNNING", message: "تمت إعادة تشغيل جلسة الحساب بنجاح", account: buildAccountSummary(id) });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message || "فشل إعادة التشغيل" });
+    }
+  });
+
+  // System Status & Controls (Account-Scoped)
+  app.get("/api/system/status", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
+    const sessionExists = tg.hasSession();
+    const settings = db.getSettings(accountId);
+    const rec = db.getAccountRecord(accountId);
 
     res.json({
-      status: telegramService.isConnected && telegramService.isRunning ? "RUNNING" : "STOPPED",
-      is_connected: telegramService.isConnected,
-      session_exists: sessionExists || telegramService.isConnected,
-      account: telegramService.account,
+      account_id: accountId,
+      account_label: rec.label,
+      status: tg.isConnected && tg.isRunning ? "RUNNING" : tg.lastError && !tg.isConnected ? "ERROR" : "STOPPED",
+      is_connected: tg.isConnected,
+      session_exists: sessionExists || tg.isConnected,
+      account: tg.account || tg.getCachedAccountProfile(),
       monitor_mode: settings.monitor_mode,
       matching_rule: "يكفي وجود كلمة مفتاحية واحدة فقط",
       keyword_threshold: 1,
       queue_size: 0,
-      last_error: telegramService.lastError
+      last_error: tg.lastError
     });
   });
 
-  app.post("/api/system/start", async (_req: Request, res: Response) => {
-    if (!telegramService.isConnected) {
-      const connected = await telegramService.autoConnect();
+  app.post("/api/system/start", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
+    if (!tg.isConnected) {
+      const connected = await tg.autoConnect();
       if (!connected) {
-        return res.status(400).json({ success: false, error: "يجب تسجيل الدخول وربط حساب تيليجرام أولاً." });
+        return res.status(400).json({ success: false, status: "NEEDS_AUTH", error: "يجب تسجيل الدخول وربط حساب تيليجرام أولاً." });
       }
     }
-    telegramService.isRunning = true;
+    tg.isRunning = true;
+    db.setAccountShouldRun(accountId, true);
     res.json({ success: true, status: "RUNNING", message: "تم تشغيل نظام المراقبة بنجاح" });
   });
 
-  app.post("/api/system/stop", (_req: Request, res: Response) => {
-    telegramService.isRunning = false;
+  app.post("/api/system/stop", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
+    await tg.pauseOnly();
     res.json({ success: true, status: "STOPPED", message: "تم إيقاف المراقبة مؤقتاً" });
   });
 
-  app.post("/api/system/restart", async (_req: Request, res: Response) => {
+  app.post("/api/system/restart", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     try {
-      await telegramService.autoConnect();
-      telegramService.isRunning = true;
+      db.setAccountShouldRun(accountId, true);
+      await tg.autoConnect();
+      tg.isRunning = true;
       res.json({ success: true, status: "RUNNING", message: "تمت إعادة تشغيل الجلسة بنجاح" });
     } catch (e: any) {
       res.status(500).json({ error: e.message || "فشل إعادة التشغيل" });
     }
   });
 
-  // Real Telegram MTProto Authentication Endpoints
+  // Real Telegram MTProto Authentication Endpoints (Account-Scoped)
   const handleRequestCode = async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     const { phone } = req.body;
     if (!phone || !phone.trim()) {
       return res.status(400).json({ error: "رقم الهاتف مطلوب" });
     }
     try {
-      const result = await telegramService.requestCode(phone.trim());
+      const result = await tg.requestCode(phone.trim());
       res.json({
         success: true,
+        account_id: accountId,
         message: result.message,
         phone_code_hash: result.phoneCodeHash,
         is_code_via_app: result.isCodeViaApp,
       });
     } catch (err: any) {
-      console.error("Error in request-code endpoint:", err);
+      console.error(`[Account #${accountId}] Error in request-code:`, err);
       res.status(400).json({ error: err.message || "فشل إرسال رمز تسجيل الدخول عبر تيليجرام" });
     }
   };
@@ -267,36 +393,39 @@ async function startServer() {
   app.post("/api/auth/request-code", handleRequestCode);
 
   const handleVerifyCode = async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     const { code, password } = req.body;
     if (!code || !code.trim()) {
       return res.status(400).json({ error: "رمز التحقق مطلوب" });
     }
     try {
-      const result = await telegramService.verifyCode(code.trim(), password);
+      const result = await tg.verifyCode(code.trim(), password);
       if (result.requires2FA) {
         return res.json({
           status: "2fa_required",
           message: "Password needed",
           requires_2fa: true,
           error: result.error,
+          account_id: accountId,
         });
       }
       if (result.success && result.account) {
-        // Automatically sync groups from Telegram dialogs
-        telegramService.getDialogGroups().then((groups) => {
+        tg.getDialogGroups().then((groups) => {
           if (groups && groups.length > 0) {
-            db.syncMonitoredGroups(groups);
+            db.syncMonitoredGroups(groups, accountId);
           }
         });
 
         return res.json({
           success: true,
           status: "RUNNING",
+          account_id: accountId,
           user: result.account,
         });
       }
     } catch (err: any) {
-      console.error("Error in verify-code endpoint:", err);
+      console.error(`[Account #${accountId}] Error in verify-code:`, err);
       return res.status(400).json({ error: err.message || "رمز التحقق غير صحيح" });
     }
   };
@@ -310,30 +439,32 @@ async function startServer() {
   app.post("/api/auth/verify", handleVerifyCode);
 
   const handleVerifyPassword = async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     const { password } = req.body;
     if (!password) {
       return res.status(400).json({ error: "كلمة مرور التحقق بخطوتين مطلوبة" });
     }
     try {
-      const result = await telegramService.verifyPassword(password);
+      const result = await tg.verifyPassword(password);
       if (result.success && result.account) {
-        // Automatically sync groups from Telegram dialogs
-        telegramService.getDialogGroups().then((groups) => {
+        tg.getDialogGroups().then((groups) => {
           if (groups && groups.length > 0) {
-            db.syncMonitoredGroups(groups);
+            db.syncMonitoredGroups(groups, accountId);
           }
         });
 
         return res.json({
           success: true,
           status: "connected",
+          account_id: accountId,
           user: result.account,
           message: "تم التحقق من كلمة مرور 2FA بنجاح",
         });
       }
       return res.status(400).json({ error: result.error || "كلمة مرور 2FA غير صحيحة" });
     } catch (err: any) {
-      console.error("Error in verify-password endpoint:", err);
+      console.error(`[Account #${accountId}] Error in verify-password:`, err);
       return res.status(400).json({ error: err.message || "كلمة مرور 2FA غير صحيحة" });
     }
   };
@@ -345,23 +476,27 @@ async function startServer() {
   app.post("/api/auth/verify-password", handleVerifyPassword);
   app.post("/api/auth/verify-2fa", handleVerifyPassword);
 
-  app.get("/api/telegram/status", (_req: Request, res: Response) => {
+  app.get("/api/telegram/status", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     res.json({
-      is_connected: telegramService.isConnected,
-      status: telegramService.isConnected && telegramService.isRunning ? "RUNNING" : "STOPPED",
-      account: telegramService.account,
-      last_error: telegramService.lastError,
+      account_id: accountId,
+      is_connected: tg.isConnected,
+      status: tg.isConnected && tg.isRunning ? "RUNNING" : "STOPPED",
+      account: tg.account || tg.getCachedAccountProfile(),
+      last_error: tg.lastError,
     });
   });
 
-  // Message Tester Endpoint (Arabic Normalizer & Matcher)
+  // Message Tester Endpoint (Account-Scoped)
   app.post("/api/system/test-message", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const { text } = req.body;
     if (!text) {
       return res.status(400).json({ error: "نص الرسالة مطلوب" });
     }
 
-    const keywords = db.getKeywords();
+    const keywords = db.getKeywords(accountId);
     const activeKws = keywords.filter((k) => k.enabled).map((k) => k.keyword);
     const result = KeywordMatcherTS.matchMessage(text, activeKws);
 
@@ -378,19 +513,20 @@ async function startServer() {
     });
   });
 
-  // Message Simulator Endpoint
+  // Message Simulator Endpoint (Account-Scoped)
   app.post("/api/system/simulate-incoming", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const { text, group_title, sender_name, message_id } = req.body;
     const msgId = Number(message_id) || Math.floor(1000 + Math.random() * 9000);
     const gTitle = group_title || "مجموعة تجريبية";
     const sender = sender_name || "مستخدم تيليجرام";
     const chatId = -10099887766;
 
-    const keywords = db.getKeywords();
+    const keywords = db.getKeywords(accountId);
     const activeKws = keywords.filter((k) => k.enabled).map((k) => k.keyword);
     const matchResult = KeywordMatcherTS.matchMessage(text, activeKws);
 
-    db.recordGroupMessage(chatId, gTitle, matchResult.isMatch);
+    db.recordGroupMessage(chatId, gTitle, matchResult.isMatch, accountId);
 
     if (!matchResult.isMatch) {
       return res.json({
@@ -401,17 +537,16 @@ async function startServer() {
       });
     }
 
-    // Increment keyword match counters
     matchResult.matched.forEach((kw) => {
-      db.incrementKeywordMatch(kw);
+      db.incrementKeywordMatch(kw, accountId);
     });
 
-    const activeRecipients = db.getRecipients().filter((r) => r.enabled);
+    const activeRecipients = db.getRecipients(accountId).filter((r) => r.enabled);
     const forwardResults: any[] = [];
 
     for (const rec of activeRecipients) {
-      const dedupKey = `${chatId}:${msgId}:${rec.username}`;
-      const isDuplicate = db.isDuplicate(dedupKey);
+      const dedupKey = `${accountId}:${chatId}:${msgId}:${rec.username}`;
+      const isDuplicate = db.isDuplicate(dedupKey, accountId);
 
       if (isDuplicate) {
         forwardResults.push({
@@ -420,20 +555,23 @@ async function startServer() {
           reason: "Deduplication: Already forwarded previously"
         });
       } else {
-        db.addDedupKey(dedupKey);
-        db.recordForwardSuccess(rec.username);
+        db.addDedupKey(dedupKey, accountId);
+        db.recordForwardSuccess(rec.username, accountId);
 
-        const logEntry = db.addForwardLog({
-          group_title: gTitle,
-          group_id: chatId,
-          message_id: msgId,
-          sender_name: sender,
-          matched_keywords: matchResult.matched.join(","),
-          recipient: rec.username,
-          status: "FORWARDED",
-          details: undefined,
-          text_snippet: text.slice(0, 120)
-        });
+        const logEntry = db.addForwardLog(
+          {
+            group_title: gTitle,
+            group_id: chatId,
+            message_id: msgId,
+            sender_name: sender,
+            matched_keywords: matchResult.matched.join(","),
+            recipient: rec.username,
+            status: "FORWARDED",
+            details: undefined,
+            text_snippet: text.slice(0, 120)
+          },
+          accountId
+        );
 
         forwardResults.push({
           recipient: rec.username,
@@ -452,74 +590,84 @@ async function startServer() {
     });
   });
 
-  // Keywords CRUD
-  app.get("/api/keywords", (_req: Request, res: Response) => {
-    res.json(db.getKeywords());
+  // Keywords CRUD (Account-Scoped)
+  app.get("/api/keywords", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    res.json(db.getKeywords(accountId));
   });
 
   app.post("/api/keywords", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const { keyword } = req.body;
     if (!keyword || !keyword.trim()) {
       return res.status(400).json({ detail: "الكلمة المفتاحية لا يمكن أن تكون فارغة" });
     }
     const clean = keyword.trim();
-    const existing = db.getKeywords().find((k) => k.keyword.toLowerCase() === clean.toLowerCase());
+    const existing = db.getKeywords(accountId).find((k) => k.keyword.toLowerCase() === clean.toLowerCase());
     if (existing) {
       return res.status(400).json({ detail: "الكلمة المفتاحية موجودة مسبقاً" });
     }
 
-    const newItem = db.addKeyword(clean);
+    const newItem = db.addKeyword(clean, accountId);
     res.status(201).json(newItem);
   });
 
   app.put("/api/keywords/:id", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const id = Number(req.params.id);
-    const updated = db.updateKeyword(id, req.body);
+    const updated = db.updateKeyword(id, req.body, accountId);
     if (!updated) return res.status(404).json({ detail: "الكلمة غير موجودة" });
     res.json(updated);
   });
 
   app.delete("/api/keywords/:id", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const id = Number(req.params.id);
-    const success = db.deleteKeyword(id);
+    const success = db.deleteKeyword(id, accountId);
     if (!success) return res.status(404).json({ detail: "الكلمة غير موجودة" });
     res.json({ success: true, message: "تم حذف الكلمة بنجاح" });
   });
 
-  // Recipients CRUD
-  app.get("/api/recipients", (_req: Request, res: Response) => {
-    res.json(db.getRecipients());
+  // Recipients CRUD (Account-Scoped)
+  app.get("/api/recipients", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    res.json(db.getRecipients(accountId));
   });
 
   app.post("/api/recipients", (req: Request, res: Response) => {
-    let { username } = req.body;
+    const accountId = resolveAccountId(req);
+    const { username } = req.body;
     if (!username || !username.trim()) {
       return res.status(400).json({ detail: "اسم المستخدم مطلوب" });
     }
-    const newItem = db.addRecipient(username);
+    const newItem = db.addRecipient(username, accountId);
     res.status(201).json(newItem);
   });
 
   app.put("/api/recipients/:id", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const id = Number(req.params.id);
-    const updated = db.updateRecipient(id, req.body);
+    const updated = db.updateRecipient(id, req.body, accountId);
     if (!updated) return res.status(404).json({ detail: "المستلم غير موجود" });
     res.json(updated);
   });
 
   app.delete("/api/recipients/:id", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const id = Number(req.params.id);
-    const success = db.deleteRecipient(id);
+    const success = db.deleteRecipient(id, accountId);
     if (!success) return res.status(404).json({ detail: "المستلم غير موجود" });
     res.json({ success: true, message: "تم حذف المستلم بنجاح" });
   });
 
   app.post("/api/recipients/:id/test", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     const id = Number(req.params.id);
-    const item = db.getRecipients().find((r) => r.id === id);
+    const item = db.getRecipients(accountId).find((r) => r.id === id);
     if (!item) return res.status(404).json({ detail: "المستلم غير موجود" });
 
-    if (!telegramService.isConnected) {
+    if (!tg.isConnected || !tg.client) {
       return res.json({
         success: false,
         message: `حساب Telegram غير متصل حالياً. يرجى تسجيل الدخول أولاً لتجربة الإرسال المباشر إلى ${item.username}.`
@@ -527,30 +675,34 @@ async function startServer() {
     }
 
     try {
-      // Test sending a ping message to the user via MTProto
+      await tg.client.sendMessage(item.username, {
+        message: "🔔 رسالة اختبار من نظام فلترة وتحويل التيليجرام: الاتصال بالمستلم يعمل بنجاح.",
+      });
       return res.json({
         success: true,
-        message: `المستلم ${item.username} مفعل وجاهز لاستقبال الرسائل المعاد توجيهها.`
+        message: `تم إرسال رسالة اختبار بنجاح إلى ${item.username}`
       });
     } catch (e: any) {
-      return res.status(500).json({ error: e.message || "فشل اختبار المستلم" });
+      return res.json({ success: false, error: `تعذر الإرسال إلى ${item.username}: ${e.message || e}` });
     }
   });
 
-  // Groups Management
-  app.get("/api/groups", async (_req: Request, res: Response) => {
+  // Groups Management (Account-Scoped)
+  app.get("/api/groups", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     try {
-      if (telegramService.isConnected) {
+      if (tg.isConnected) {
         try {
-          const liveGroups = await telegramService.getDialogGroups();
+          const liveGroups = await tg.getDialogGroups();
           if (liveGroups && liveGroups.length > 0) {
-            db.syncMonitoredGroups(liveGroups);
+            db.syncMonitoredGroups(liveGroups, accountId);
           }
         } catch (tgErr) {
-          console.warn("[Telegram] Error fetching dialog groups in GET /api/groups:", tgErr);
+          console.warn(`[Account #${accountId}] Error fetching dialog groups in GET /api/groups:`, tgErr);
         }
       }
-      res.json(db.getMonitoredGroups());
+      res.json(db.getMonitoredGroups(accountId));
     } catch (err: any) {
       console.error("Error in GET /api/groups:", err);
       res.status(500).json({ error: err.message || "فشل جلب المجموعات" });
@@ -558,25 +710,28 @@ async function startServer() {
   });
 
   app.put("/api/groups/:id", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const id = Number(req.params.id);
-    const updated = db.updateGroup(id, req.body);
+    const updated = db.updateGroup(id, req.body, accountId);
     if (!updated) return res.status(404).json({ detail: "المجموعة غير موجودة" });
     res.json(updated);
   });
 
-  app.post("/api/groups/sync", async (_req: Request, res: Response) => {
+  app.post("/api/groups/sync", async (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
     try {
-      if (!telegramService.isConnected) {
+      if (!tg.isConnected) {
         return res.status(400).json({
           success: false,
           error: "حساب تيليجرام غير متصل حالياً. يرجى تسجيل الدخول أولاً لتتمكن من مزامنة المجموعات الفعلية.",
-          count: db.getMonitoredGroups().length,
-          groups: db.getMonitoredGroups(),
+          count: db.getMonitoredGroups(accountId).length,
+          groups: db.getMonitoredGroups(accountId),
         });
       }
 
-      const realGroups = await telegramService.getDialogGroups();
-      const synced = db.syncMonitoredGroups(realGroups);
+      const realGroups = await tg.getDialogGroups();
+      const synced = db.syncMonitoredGroups(realGroups, accountId);
       return res.json({
         success: true,
         count: synced.length,
@@ -588,13 +743,14 @@ async function startServer() {
     }
   });
 
-  // Logs
+  // Logs (Account-Scoped)
   app.get("/api/logs", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
     const status = req.query.status as string;
     const recipient = req.query.recipient as string;
     const keyword = req.query.keyword as string;
 
-    let logs = db.getForwardLogs();
+    let logs = db.getForwardLogs(accountId);
     if (status && status !== "ALL") {
       logs = logs.filter((l) => l.status === status);
     }
@@ -607,27 +763,24 @@ async function startServer() {
     res.json(logs);
   });
 
-  app.delete("/api/logs", (_req: Request, res: Response) => {
-    db.clearLogs();
+  app.delete("/api/logs", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    db.clearLogs(accountId);
     res.json({ success: true, message: "تم مسح السجلات بنجاح" });
   });
 
-  // Stats
-  app.get("/api/stats", (_req: Request, res: Response) => {
-    const keywords = db.getKeywords();
-    const recipients = db.getRecipients();
-    const monitoredGroups = db.getMonitoredGroups();
-    const forwardLogs = db.getForwardLogs();
-    const metrics = db.getMetrics();
+  // Stats (Account-Scoped)
+  app.get("/api/stats", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const keywords = db.getKeywords(accountId);
+    const recipients = db.getRecipients(accountId);
+    const monitoredGroups = db.getMonitoredGroups(accountId);
+    const forwardLogs = db.getForwardLogs(accountId);
+    const metrics = db.getMetrics(accountId);
 
     const activeKeywordsCount = keywords.filter((k) => k.enabled).length;
     const activeRecipientsCount = recipients.filter((r) => r.enabled).length;
     const monitoredGroupsCount = monitoredGroups.filter((g) => g.is_monitored).length;
-
-    const totalForwardsSuccessful = metrics.total_forwards_successful;
-    const totalForwardsFailed = metrics.total_forwards_failed;
-    const totalMessagesMatched = metrics.total_messages_matched;
-    const totalMessagesMonitored = metrics.total_messages_monitored;
 
     const topKeywords = [...keywords]
       .sort((a, b) => b.matched_count - a.matched_count)
@@ -637,7 +790,7 @@ async function startServer() {
     const topGroups = [...monitoredGroups]
       .sort((a, b) => b.matched_count - a.matched_count)
       .slice(0, 8)
-      .map((g) => ({ name: g.title, matched: g.matched_count, forwarded: g.messages_count }));
+      .map((g) => ({ name: g.title, matched: g.matched_count, forwarded: g.forwarded_count || g.messages_count }));
 
     const topRecipients = [...recipients]
       .sort((a, b) => b.forwarded_count - a.forwarded_count)
@@ -654,10 +807,10 @@ async function startServer() {
     }));
 
     res.json({
-      total_messages_monitored: totalMessagesMonitored,
-      total_messages_matched: totalMessagesMatched,
-      total_forwards_successful: totalForwardsSuccessful,
-      total_forwards_failed: totalForwardsFailed,
+      total_messages_monitored: metrics.total_messages_monitored,
+      total_messages_matched: metrics.total_messages_matched,
+      total_forwards_successful: metrics.total_forwards_successful,
+      total_forwards_failed: metrics.total_forwards_failed,
       active_keywords_count: activeKeywordsCount,
       active_recipients_count: activeRecipientsCount,
       monitored_groups_count: monitoredGroupsCount,
@@ -668,16 +821,18 @@ async function startServer() {
     });
   });
 
-  // Settings
-  app.get("/api/settings", (_req: Request, res: Response) => {
-    const settings = db.getSettings();
+  // Settings (Account-Scoped)
+  app.get("/api/settings", (req: Request, res: Response) => {
+    const accountId = resolveAccountId(req);
+    const tg = telegramManager.getService(accountId);
+    const settings = db.getSettings(accountId);
     res.json({
       telegram: {
         api_id: 25002565,
-        phone: telegramService.account?.phone || "",
-        is_connected: telegramService.isConnected,
-        status: telegramService.isConnected && telegramService.isRunning ? "RUNNING" : "STOPPED",
-        session_name: "telegram_userbot"
+        phone: tg.account?.phone || tg.getCachedAccountProfile()?.phone || "",
+        is_connected: tg.isConnected,
+        status: tg.isConnected && tg.isRunning ? "RUNNING" : "STOPPED",
+        session_name: `telegram_session_${accountId}.json`
       },
       filtering: {
         matching_rule: "يكفي وجود كلمة مفتاحية واحدة فقط (ANY Keyword)",
@@ -703,7 +858,8 @@ async function startServer() {
   });
 
   app.put("/api/settings", (req: Request, res: Response) => {
-    const updated = db.updateSettings(req.body);
+    const accountId = resolveAccountId(req);
+    const updated = db.updateSettings(req.body, accountId);
     res.json({ success: true, message: "تم تحديث الإعدادات بنجاح", settings: updated });
   });
 
@@ -723,7 +879,7 @@ async function startServer() {
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Telegram Userbot Web Dashboard & API running at http://0.0.0.0:${PORT}`);
+    console.log(`Telegram Userbot Multi-Account Web Dashboard & API running at http://0.0.0.0:${PORT}`);
   });
 }
 

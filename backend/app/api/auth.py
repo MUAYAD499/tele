@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status, Header
 from fastapi.responses import JSONResponse
-from jose import JWTError, jwt
+from jose import jwt
 from typing import Optional
 
 from backend.app.config import settings
@@ -10,9 +10,9 @@ from backend.app.schemas.schemas import (
     TokenResponse,
     TelegramPhoneRequest,
     TelegramCodeRequest,
-    TelegramPasswordRequest
 )
-from backend.app.services.telegram_client import telegram_service
+from backend.app.api.dependencies import get_account_id
+from backend.app.services.telegram_client import telegram_manager
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -27,10 +27,6 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
 
 
 def get_current_user(authorization: Optional[str] = Header(None)):
-    """
-    Validates dashboard authentication token.
-    Designed to be resilient and prevent blocking Telegram login and system operations.
-    """
     if not authorization:
         return settings.DASHBOARD_USERNAME
 
@@ -50,7 +46,6 @@ def get_current_user(authorization: Optional[str] = Header(None)):
             return username
         return settings.DASHBOARD_USERNAME
     except Exception:
-        # Graceful fallback to default dashboard user rather than throwing 401
         return settings.DASHBOARD_USERNAME
 
 
@@ -68,7 +63,6 @@ async def login(credentials: LoginRequest):
 
 @router.get("/token", response_model=TokenResponse)
 async def get_auto_token():
-    """Provides an automated JWT token for the frontend dashboard to use seamlessly."""
     token = create_access_token(data={"sub": settings.DASHBOARD_USERNAME})
     return TokenResponse(access_token=token, user=settings.DASHBOARD_USERNAME)
 
@@ -78,17 +72,16 @@ async def get_me(user: str = Depends(get_current_user)):
     return {"username": user, "authenticated": True}
 
 
-# -------------------------------------------------------------
-# Telegram Pairing Handlers on /api/auth/* (Zero HTTP 500)
-# -------------------------------------------------------------
 @router.post("/send-code")
 @router.post("/request-code")
-async def send_code_auth(payload: TelegramPhoneRequest):
-    """
-    Sends Telegram login code wrapped in try...except to prevent HTTP 500 errors.
-    Returns phone_code_hash directly to frontend so verification input is displayed immediately.
-    """
+async def send_code_auth(
+    payload: TelegramPhoneRequest,
+    resolved_account_id: int = Depends(get_account_id)
+):
     try:
+        target_account_id = payload.account_id or resolved_account_id
+        svc = telegram_manager.get_service(target_account_id)
+
         phone = (payload.phone or "").strip()
         if not phone:
             return JSONResponse(
@@ -96,7 +89,7 @@ async def send_code_auth(payload: TelegramPhoneRequest):
                 content={"success": False, "error": "رقم الهاتف مطلوب", "detail": "رقم الهاتف مطلوب"}
             )
 
-        res = await telegram_service.send_code_request(phone)
+        res = await svc.send_code_request(phone)
         if not res.get("success"):
             return JSONResponse(
                 status_code=400 if res.get("status") != "flood_wait" else 429,
@@ -117,8 +110,14 @@ async def send_code_auth(payload: TelegramPhoneRequest):
 
 @router.post("/verify")
 @router.post("/verify-code")
-async def verify_code_auth(payload: TelegramCodeRequest):
+async def verify_code_auth(
+    payload: TelegramCodeRequest,
+    resolved_account_id: int = Depends(get_account_id)
+):
     try:
+        target_account_id = payload.account_id or resolved_account_id
+        svc = telegram_manager.get_service(target_account_id)
+
         code = (payload.code or "").strip()
         if not code:
             return JSONResponse(
@@ -126,7 +125,7 @@ async def verify_code_auth(payload: TelegramCodeRequest):
                 content={"success": False, "error": "رمز التحقق مطلوب", "detail": "رمز التحقق مطلوب"}
             )
 
-        res = await telegram_service.sign_in_with_code(
+        res = await svc.sign_in_with_code(
             code=code,
             password=payload.password,
             phone=payload.phone,
@@ -137,6 +136,7 @@ async def verify_code_auth(payload: TelegramCodeRequest):
                 "status": "2fa_required",
                 "message": "Password needed",
                 "requires_2fa": True,
+                "account_id": target_account_id,
                 "success": False
             }
         if not res.get("success"):
@@ -150,4 +150,3 @@ async def verify_code_auth(payload: TelegramCodeRequest):
             status_code=400,
             content={"success": False, "status": "error", "error": str(e), "detail": str(e)}
         )
-

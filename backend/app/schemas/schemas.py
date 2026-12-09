@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
@@ -13,6 +13,33 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: str
+
+
+# Accounts
+class AccountCreate(BaseModel):
+    label: Optional[str] = None
+    clone_from_account_id: Optional[int] = None
+
+
+class AccountRename(BaseModel):
+    label: str
+
+
+class AccountSummaryResponse(BaseModel):
+    id: int
+    label: str
+    status: str
+    is_connected: bool
+    is_running: bool
+    session_exists: bool
+    account: Optional[Dict[str, Any]] = None
+    monitor_mode: str = "ALL"
+    active_keywords_count: int = 0
+    active_recipients_count: int = 0
+    monitored_groups_count: int = 0
+    total_forwards_successful: int = 0
+    last_error: Optional[str] = None
+    created_at: datetime
 
 
 # Keywords
@@ -31,6 +58,7 @@ class KeywordUpdate(BaseModel):
 
 class KeywordResponse(BaseModel):
     id: int
+    account_id: Optional[int] = 1
     keyword: str
     normalized_keyword: str
     enabled: bool
@@ -58,6 +86,7 @@ class RecipientUpdate(BaseModel):
 
 class RecipientResponse(BaseModel):
     id: int
+    account_id: Optional[int] = 1
     username: str
     enabled: bool
     forwarded_count: int
@@ -75,6 +104,7 @@ class GroupUpdate(BaseModel):
 
 class GroupResponse(BaseModel):
     id: int
+    account_id: Optional[int] = 1
     chat_id: int
     title: str
     username: Optional[str] = None
@@ -91,6 +121,7 @@ class GroupResponse(BaseModel):
 # Logs
 class LogResponse(BaseModel):
     id: int
+    account_id: Optional[int] = 1
     timestamp: datetime
     group_title: Optional[str]
     chat_id: int
@@ -122,7 +153,9 @@ class StatsResponse(BaseModel):
 
 # System & Settings
 class SystemStatusResponse(BaseModel):
-    status: str  # RUNNING, STOPPED, STARTING, STOPPING, RECONNECTING, ERROR
+    account_id: int = 1
+    account_label: Optional[str] = None
+    status: str
     is_connected: bool
     session_exists: bool
     account: Optional[Dict[str, Any]] = None
@@ -136,7 +169,7 @@ class SystemStatusResponse(BaseModel):
 class SettingsUpdate(BaseModel):
     forward_delay: Optional[float] = None
     retry_attempts: Optional[int] = None
-    monitor_mode: Optional[str] = None  # ALL / SELECTED
+    monitor_mode: Optional[str] = None
     timezone: Optional[str] = None
     log_level: Optional[str] = None
 
@@ -144,6 +177,7 @@ class SettingsUpdate(BaseModel):
 # Telegram Auth Flow
 class TelegramPhoneRequest(BaseModel):
     phone: str
+    account_id: Optional[int] = None
 
 
 class TelegramCodeRequest(BaseModel):
@@ -151,10 +185,12 @@ class TelegramCodeRequest(BaseModel):
     password: Optional[str] = None
     phone: Optional[str] = None
     phone_code_hash: Optional[str] = None
+    account_id: Optional[int] = None
 
 
 class TelegramPasswordRequest(BaseModel):
     password: str
+    account_id: Optional[int] = None
 
 
 # Live Message Test

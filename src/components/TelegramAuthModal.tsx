@@ -1,42 +1,63 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Bot,
-  Phone,
-  KeyRound,
-  Lock,
   CheckCircle2,
   AlertCircle,
   X,
   ArrowRight,
   RotateCw,
-  ShieldCheck
+  ShieldCheck,
+  RefreshCw
 } from "lucide-react";
 import { api } from "../api/client";
-import { SystemStatus } from "../types";
+import { SystemStatus, TelegramAccountProfile } from "../types";
 
 interface TelegramAuthModalProps {
   isOpen: boolean;
   onClose: () => void;
-  status: SystemStatus | null;
+  accountId: number;
+  accountLabel?: string;
+  isConnected?: boolean;
+  accountProfile?: TelegramAccountProfile | null;
+  status?: SystemStatus | null;
   onSuccess: () => void;
 }
 
 export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
   isOpen,
   onClose,
+  accountId,
+  accountLabel,
+  isConnected,
+  accountProfile,
   status,
   onSuccess
 }) => {
+  const effectiveConnected = isConnected ?? status?.is_connected ?? false;
+  const effectiveProfile = accountProfile ?? status?.account ?? null;
+
   const [step, setStep] = useState<"PHONE" | "CODE" | "2FA" | "CONNECTED">(
-    status?.is_connected ? "CONNECTED" : "PHONE"
+    effectiveConnected ? "CONNECTED" : "PHONE"
   );
-  const [phone, setPhone] = useState(status?.account?.phone || "");
+  const [phone, setPhone] = useState(effectiveProfile?.phone || "");
   const [phoneCodeHash, setPhoneCodeHash] = useState<string>("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setStep(effectiveConnected ? "CONNECTED" : "PHONE");
+      setPhone(effectiveProfile?.phone || "");
+      setPhoneCodeHash("");
+      setCode("");
+      setPassword("");
+      setError(null);
+      setInfoMessage(null);
+    }
+  }, [isOpen, accountId, effectiveConnected]);
 
   if (!isOpen) return null;
 
@@ -47,7 +68,7 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
     setError(null);
     setInfoMessage(null);
     try {
-      const res = await api.requestTelegramCode(phone.trim());
+      const res = await api.requestTelegramCode(phone.trim(), accountId);
       const hash = res.phone_code_hash || (res as any).phoneCodeHash;
       if (hash) {
         setPhoneCodeHash(hash);
@@ -67,7 +88,13 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.verifyTelegramCode(code.trim(), undefined, phone.trim(), phoneCodeHash || undefined);
+      const res = await api.verifyTelegramCode(
+        code.trim(),
+        undefined,
+        phone.trim(),
+        phoneCodeHash || undefined,
+        accountId
+      );
       if (res.status === "2fa_required" || res.requires_2fa) {
         setError(null);
         setStep("2FA");
@@ -80,7 +107,11 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
         setError(res.error || res.message || "رمز التحقق غير صحيح");
       }
     } catch (err: any) {
-      if (err.requires_2fa || err.status === "2fa_required" || (err.message && (err.message.includes("2FA") || err.message.includes("Password needed")))) {
+      if (
+        err.requires_2fa ||
+        err.status === "2fa_required" ||
+        (err.message && (err.message.includes("2FA") || err.message.includes("Password needed")))
+      ) {
         setError(null);
         setStep("2FA");
       } else {
@@ -97,7 +128,7 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.verifyTelegramPassword(password.trim());
+      const res = await api.verifyTelegramPassword(password.trim(), accountId);
       if (res.success || res.status === "connected" || res.status === "RUNNING") {
         setStep("CONNECTED");
         onSuccess();
@@ -121,16 +152,16 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-bold text-white">
-                ربط حساب Telegram الحقيقي (MTProto)
+                ربط حساب Telegram — {accountLabel || `الحساب #${accountId}`}
               </h3>
               <p className="text-[11px] text-slate-400">
-                اتصال مباشر بخوادم Telegram الرسمية عبر Telethon/GramJS
+                جلسة MTProto مستقلة تماماً لهذا الحساب
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
+            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -150,26 +181,23 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
           </div>
         )}
 
-        {/* Step 1: Phone */}
         {step === "PHONE" && (
           <form onSubmit={handleRequestCode} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                 رقم الهاتف مع المفتاح الدولي:
               </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="+967730000000"
-                  className="w-full px-4 py-2.5 rounded-xl bg-[#050608] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-blue-500/50"
-                  required
-                  autoFocus
-                />
-              </div>
+              <input
+                type="text"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="+967730000000"
+                className="w-full px-4 py-2.5 rounded-xl bg-[#050608] border border-white/10 text-xs text-white font-mono focus:outline-none focus:border-blue-500/50"
+                required
+                autoFocus
+              />
               <span className="text-[10px] text-slate-400 mt-1.5 block leading-relaxed">
-                سيقوم الـ Backend بالاتصال المباشر بخوادم تيليجرام لإرسال رمز التحقق الحقيقي إلى تطبيق Telegram على هاتفك.
+                سيتم حفظ الجلسة بشكل مستقل للحساب (#{accountId}) دون التأثير على أي حسابات أخرى مربوطة.
               </span>
             </div>
 
@@ -190,7 +218,6 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
           </form>
         )}
 
-        {/* Step 2: Code Verification */}
         {step === "CODE" && (
           <form onSubmit={handleVerifyCode} className="space-y-4">
             <div>
@@ -218,14 +245,14 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
                   setStep("PHONE");
                   setError(null);
                 }}
-                className="w-1/3 py-2.5 rounded-xl text-xs text-slate-400 hover:text-white hover:bg-white/10"
+                className="w-1/3 py-2.5 rounded-xl text-xs text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
               >
                 تغيير الرقم
               </button>
               <button
                 type="submit"
                 disabled={loading}
-                className="w-2/3 flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 transition-all cursor-pointer disabled:opacity-50 font-bold"
+                className="w-2/3 flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs bg-emerald-500 text-slate-950 hover:bg-emerald-400 transition-all cursor-pointer disabled:opacity-50 font-bold"
               >
                 {loading ? <RotateCw className="w-4 h-4 animate-spin" /> : <span>التحقق من الكود وحفظ الجلسة</span>}
               </button>
@@ -233,7 +260,6 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
           </form>
         )}
 
-        {/* Step 3: 2FA */}
         {step === "2FA" && (
           <form onSubmit={handleVerifyPassword} className="space-y-4">
             <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-center gap-2">
@@ -259,32 +285,52 @@ export const TelegramAuthModal: React.FC<TelegramAuthModalProps> = ({
             <button
               type="submit"
               disabled={loading}
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 transition-all cursor-pointer disabled:opacity-50 font-bold"
+              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs bg-emerald-500 text-slate-950 hover:bg-emerald-400 transition-all cursor-pointer disabled:opacity-50 font-bold"
             >
               {loading ? <RotateCw className="w-4 h-4 animate-spin" /> : <span>تأكيد 2FA وإنشاء Session دائم</span>}
             </button>
           </form>
         )}
 
-        {/* Connected State */}
         {step === "CONNECTED" && (
-          <div className="text-center py-4 space-y-3">
+          <div className="text-center py-4 space-y-4">
             <div className="w-12 h-12 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center mx-auto shadow-[0_0_15px_rgba(16,185,129,0.4)]">
               <CheckCircle2 className="w-6 h-6" />
             </div>
             <div>
-              <h4 className="text-sm font-bold text-white">تم الاتصال بخوادم Telegram بنجاح!</h4>
-              <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                تم حفظ الجلسة (Telegram Session) في التخزين الدائم. الـ Worker نشط الآن في الخلفية لمراقبة المجموعات فورياً.
+              <h4 className="text-sm font-bold text-white">
+                الحساب متصل بخوادم Telegram بنجاح!
+              </h4>
+              {effectiveProfile && (
+                <p className="text-xs font-mono text-blue-300 mt-1">
+                  {effectiveProfile.username ? `@${effectiveProfile.username}` : effectiveProfile.first_name}
+                  {effectiveProfile.phone ? ` · ${effectiveProfile.phone}` : ""}
+                </p>
+              )}
+              <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                تم حفظ جلسة هذا الحساب بشكل مستقل في التخزين الدائم.
               </p>
             </div>
 
-            <div className="pt-2">
+            <div className="flex items-center gap-2 pt-2">
               <button
-                onClick={onClose}
-                className="w-full py-2.5 rounded-xl text-xs font-semibold bg-white/10 text-white hover:bg-white/15 transition-all cursor-pointer"
+                type="button"
+                onClick={() => {
+                  setStep("PHONE");
+                  setPhone("");
+                  setError(null);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-medium bg-white/5 text-slate-300 hover:bg-white/10 border border-white/10 transition-all cursor-pointer"
               >
-                العودة إلى لوحة التحكم
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>إعادة ربط برقم آخر</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition-all cursor-pointer"
+              >
+                العودة إلى لوحة الحساب
               </button>
             </div>
           </div>

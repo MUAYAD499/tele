@@ -12,6 +12,7 @@ class QueueItem:
     sender_name: Optional[str]
     matched_keywords: list[str]
     recipients: list[str]
+    account_id: int = 1
     raw_text: Optional[str] = None
     created_at: datetime = field(default_factory=datetime.utcnow)
     retry_count: int = 0

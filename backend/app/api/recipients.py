@@ -4,17 +4,12 @@ from typing import List
 
 from backend.app.database import get_db
 from backend.app.api.auth import get_current_user
+from backend.app.api.dependencies import get_account_id, DEFAULT_RECIPIENTS
 from backend.app.models.recipient import Recipient
 from backend.app.schemas.schemas import RecipientCreate, RecipientUpdate, RecipientResponse
-from backend.app.services.telegram_client import telegram_service
+from backend.app.services.telegram_client import telegram_manager
 
 router = APIRouter(prefix="/api/recipients", tags=["Recipients Management"])
-
-DEFAULT_RECIPIENTS = [
-    "@topmark1st",
-    "@tamkeenco3",
-    "@m_9q6"
-]
 
 
 def clean_username(u: str) -> str:
@@ -26,22 +21,23 @@ def clean_username(u: str) -> str:
 
 @router.get("", response_model=List[RecipientResponse])
 async def list_recipients(
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
-    recipients = db.query(Recipient).order_by(Recipient.id.asc()).all()
+    recipients = db.query(Recipient).filter(Recipient.account_id == account_id).order_by(Recipient.id.asc()).all()
     if not recipients:
         for r in DEFAULT_RECIPIENTS:
-            item = Recipient(username=r, enabled=True)
-            db.add(item)
+            db.add(Recipient(account_id=account_id, username=r, enabled=True))
         db.commit()
-        recipients = db.query(Recipient).order_by(Recipient.id.asc()).all()
+        recipients = db.query(Recipient).filter(Recipient.account_id == account_id).order_by(Recipient.id.asc()).all()
     return recipients
 
 
 @router.post("", response_model=RecipientResponse, status_code=status.HTTP_201_CREATED)
 async def create_recipient(
     payload: RecipientCreate,
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
@@ -49,15 +45,18 @@ async def create_recipient(
     if len(uname) <= 1:
         raise HTTPException(status_code=400, detail="اسم المستخدم غير صالح")
 
-    existing = db.query(Recipient).filter(Recipient.username == uname).first()
+    existing = db.query(Recipient).filter(
+        Recipient.account_id == account_id,
+        Recipient.username == uname
+    ).first()
     if existing:
         raise HTTPException(status_code=400, detail="المستلم موجود مسبقاً في القائمة")
 
-    new_rec = Recipient(username=uname, enabled=True)
+    new_rec = Recipient(account_id=account_id, username=uname, enabled=True)
     db.add(new_rec)
     db.commit()
     db.refresh(new_rec)
-    telegram_service.refresh_cache()
+    telegram_manager.get_service(account_id).refresh_cache()
     return new_rec
 
 
@@ -65,10 +64,14 @@ async def create_recipient(
 async def update_recipient(
     recipient_id: int,
     payload: RecipientUpdate,
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
-    rec = db.query(Recipient).filter(Recipient.id == recipient_id).first()
+    rec = db.query(Recipient).filter(
+        Recipient.id == recipient_id,
+        Recipient.account_id == account_id
+    ).first()
     if not rec:
         raise HTTPException(status_code=404, detail="المستلم غير موجود")
 
@@ -83,45 +86,53 @@ async def update_recipient(
 
     db.commit()
     db.refresh(rec)
-    telegram_service.refresh_cache()
+    telegram_manager.get_service(account_id).refresh_cache()
     return rec
 
 
 @router.delete("/{recipient_id}", status_code=status.HTTP_200_OK)
 async def delete_recipient(
     recipient_id: int,
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
-    rec = db.query(Recipient).filter(Recipient.id == recipient_id).first()
+    rec = db.query(Recipient).filter(
+        Recipient.id == recipient_id,
+        Recipient.account_id == account_id
+    ).first()
     if not rec:
         raise HTTPException(status_code=404, detail="المستلم غير موجود")
 
     db.delete(rec)
     db.commit()
-    telegram_service.refresh_cache()
+    telegram_manager.get_service(account_id).refresh_cache()
     return {"success": True, "message": "تم حذف المستلم بنجاح"}
 
 
 @router.post("/{recipient_id}/test")
 async def test_recipient(
     recipient_id: int,
+    account_id: int = Depends(get_account_id),
     db: Session = Depends(get_db),
     user: str = Depends(get_current_user)
 ):
-    rec = db.query(Recipient).filter(Recipient.id == recipient_id).first()
+    rec = db.query(Recipient).filter(
+        Recipient.id == recipient_id,
+        Recipient.account_id == account_id
+    ).first()
     if not rec:
         raise HTTPException(status_code=404, detail="المستلم غير موجود")
 
-    if not telegram_service.client or not telegram_service.client.is_connected():
+    svc = telegram_manager.get_service(account_id)
+    if not svc.client or not svc.client.is_connected():
         return {
             "success": False,
-            "message": f"Telegram Userbot غير متصل حالياً. المستلم: {rec.username}"
+            "message": f"حساب Telegram غير متصل حالياً. المستلم: {rec.username}"
         }
 
     try:
-        # Send a test ping directly to verify access
-        await telegram_service.client.send_message(
+        await svc.client.send_message(
             entity=rec.username,
             message="🔔 رسالة اختبار من نظام فلترة وتحويل التيليجرام: الاتصال بالمستلم يعمل بنجاح."
         )

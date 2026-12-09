@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { Bot, AlertCircle } from "lucide-react";
 import { Navbar } from "./components/Navbar";
 import { Sidebar, TabType } from "./components/Sidebar";
+import { AccountsView } from "./components/AccountsView";
 import { DashboardOverview } from "./components/DashboardOverview";
 import { LiveTester } from "./components/LiveTester";
 import { KeywordsView } from "./components/KeywordsView";
@@ -13,8 +15,9 @@ import { ProductionFilesViewer } from "./components/ProductionFilesViewer";
 import { TelegramAuthModal } from "./components/TelegramAuthModal";
 import { LoginPage } from "./components/LoginPage";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { api } from "./api/client";
+import { api, getActiveAccountId, setActiveAccountId } from "./api/client";
 import {
+  AccountSummary,
   SystemStatus,
   Keyword,
   Recipient,
@@ -29,9 +32,15 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabType>("dashboard");
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isTelegramModalOpen, setIsTelegramModalOpen] = useState(false);
+  const [pairTargetAccountId, setPairTargetAccountId] = useState<number>(() => getActiveAccountId());
   const [actionLoading, setActionLoading] = useState(false);
+  const [bannerError, setBannerError] = useState<string | null>(null);
 
-  // Core App State
+  // Multi-Account State
+  const [accounts, setAccounts] = useState<AccountSummary[]>([]);
+  const [activeAccountId, setActiveAccountIdState] = useState<number>(() => getActiveAccountId());
+
+  // Scoped Active-Account State
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [stats, setStats] = useState<SystemStats | null>(null);
   const [keywords, setKeywords] = useState<Keyword[]>([]);
@@ -39,11 +48,20 @@ export function App() {
   const [groups, setGroups] = useState<MonitoredGroup[]>([]);
   const [logs, setLogs] = useState<ForwardLog[]>([]);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
-  const [loading, setLoading] = useState(true);
 
-  // Fetch all live data
   const fetchData = useCallback(async () => {
     try {
+      const accountsRes = await api.getAccounts().catch(() => []);
+      if (accountsRes && accountsRes.length > 0) {
+        setAccounts(accountsRes);
+        const currentId = getActiveAccountId();
+        if (!accountsRes.some((a) => a.id === currentId)) {
+          const fallbackId = accountsRes[0].id;
+          setActiveAccountId(fallbackId);
+          setActiveAccountIdState(fallbackId);
+        }
+      }
+
       const [
         statusRes,
         statsRes,
@@ -71,13 +89,10 @@ export function App() {
       if (settingsRes) setSettings(settingsRes);
     } catch (err) {
       console.error("Error refreshing data:", err);
-    } finally {
-      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    // Automatically ensure valid JWT token is saved in localStorage on dashboard load
     const initAuthToken = async () => {
       const existingToken = localStorage.getItem("telegram_auth_token");
       if (!existingToken || existingToken === "preview-token") {
@@ -97,7 +112,6 @@ export function App() {
 
     initAuthToken();
 
-    // Auto-refresh stats and logs periodically (every 10 seconds)
     const interval = setInterval(() => {
       fetchData();
     }, 10000);
@@ -105,13 +119,29 @@ export function App() {
     return () => clearInterval(interval);
   }, [fetchData]);
 
+  const handleSelectAccount = (accountId: number, navigateToDashboard: boolean = false) => {
+    setActiveAccountId(accountId);
+    setActiveAccountIdState(accountId);
+    setPairTargetAccountId(accountId);
+    if (navigateToDashboard) {
+      setActiveTab("dashboard");
+    }
+    fetchData();
+  };
+
+  const handleOpenPairModal = (targetAccountId?: number) => {
+    setPairTargetAccountId(targetAccountId ?? activeAccountId);
+    setIsTelegramModalOpen(true);
+  };
+
   const handleStart = async () => {
     setActionLoading(true);
+    setBannerError(null);
     try {
       const res = await api.startSystem();
       await fetchData();
       if (res && (!res.success || res.status === "NEEDS_AUTH")) {
-        setIsTelegramModalOpen(true);
+        handleOpenPairModal(activeAccountId);
       }
     } catch (err: any) {
       const msg = err.message || "";
@@ -121,9 +151,9 @@ export function App() {
         msg.includes("ربط حساب") ||
         msg.includes("authentication required")
       ) {
-        setIsTelegramModalOpen(true);
+        handleOpenPairModal(activeAccountId);
       } else {
-        alert(msg || "فشل التشغيل");
+        setBannerError(msg || "فشل التشغيل");
       }
     } finally {
       setActionLoading(false);
@@ -132,11 +162,12 @@ export function App() {
 
   const handleStop = async () => {
     setActionLoading(true);
+    setBannerError(null);
     try {
       await api.stopSystem();
       await fetchData();
     } catch (err: any) {
-      alert(err.message || "فشل الإيقاف");
+      setBannerError(err.message || "فشل الإيقاف");
     } finally {
       setActionLoading(false);
     }
@@ -144,11 +175,12 @@ export function App() {
 
   const handleRestart = async () => {
     setActionLoading(true);
+    setBannerError(null);
     try {
       await api.restartSystem();
       await fetchData();
     } catch (err: any) {
-      alert(err.message || "فشلت إعادة التشغيل");
+      setBannerError(err.message || "فشلت إعادة التشغيل");
     } finally {
       setActionLoading(false);
     }
@@ -163,26 +195,34 @@ export function App() {
     return <LoginPage onLoginSuccess={() => setIsAuthenticated(true)} />;
   }
 
+  const activeAccountObj = accounts.find((a) => a.id === activeAccountId);
+  const pairTargetObj = accounts.find((a) => a.id === pairTargetAccountId);
+
   return (
     <div className="min-h-screen bg-[#050608] text-slate-100 flex flex-col antialiased selection:bg-blue-600 selection:text-white">
-      {/* Top Navigation */}
       <Navbar
         status={systemStatus}
+        accounts={accounts}
+        activeAccountId={activeAccountId}
+        onSelectAccount={(id) => handleSelectAccount(id, false)}
+        onOpenAccountsTab={() => setActiveTab("accounts")}
         onStart={handleStart}
         onStop={handleStop}
         onRestart={handleRestart}
-        onOpenTelegramModal={() => setIsTelegramModalOpen(true)}
+        onOpenTelegramModal={() => handleOpenPairModal(activeAccountId)}
         onLogout={handleLogout}
         onToggleMobileMenu={() => setIsMobileMenuOpen((prev) => !prev)}
         actionLoading={actionLoading}
       />
 
-      {/* Main Layout */}
       <div className="flex-1 flex overflow-hidden">
-        {/* Sidebar */}
         <Sidebar
           activeTab={activeTab}
           onTabChange={setActiveTab}
+          accounts={accounts}
+          activeAccountId={activeAccountId}
+          onSelectAccount={(id) => handleSelectAccount(id, false)}
+          onAddAccount={() => setActiveTab("accounts")}
           activeKeywordsCount={keywords.filter((k) => k.enabled).length}
           activeRecipientsCount={recipients.filter((r) => r.enabled).length}
           groupsCount={groups.length}
@@ -191,11 +231,66 @@ export function App() {
           onCloseMobile={() => setIsMobileMenuOpen(false)}
         />
 
-        {/* Content View */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
+          {/* Active Workspace Context Strip */}
+          {activeTab !== "accounts" && activeTab !== "files" && activeAccountObj && (
+            <div className="mb-5 px-4 py-2.5 rounded-xl bg-[#0a0c10] border border-white/5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Bot className="w-4 h-4 text-blue-400 shrink-0" />
+                <span className="text-slate-400">الحساب النشط:</span>
+                <strong className="text-white truncate">{activeAccountObj.label}</strong>
+                <span className="text-slate-600">·</span>
+                <span className="font-mono text-slate-400">
+                  {activeAccountObj.account?.username
+                    ? `@${activeAccountObj.account.username}`
+                    : activeAccountObj.account?.phone || `#${activeAccountObj.id}`}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => handleOpenPairModal(activeAccountId)}
+                  className="text-blue-400 hover:text-blue-300 font-medium cursor-pointer whitespace-nowrap"
+                >
+                  {activeAccountObj.is_connected ? "إدارة الربط" : "ربط برقم هاتف"}
+                </button>
+                <span className="text-slate-700">|</span>
+                <button
+                  onClick={() => setActiveTab("accounts")}
+                  className="text-slate-300 hover:text-white font-medium cursor-pointer whitespace-nowrap"
+                >
+                  تبديل / إضافة حساب ({accounts.length})
+                </button>
+              </div>
+            </div>
+          )}
+
+          {bannerError && (
+            <div className="mb-4 p-3.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                <span>{bannerError}</span>
+              </div>
+              <button onClick={() => setBannerError(null)} className="text-red-400 hover:text-white cursor-pointer">
+                ✕
+              </button>
+            </div>
+          )}
+
           <ErrorBoundary onReset={fetchData}>
+            {activeTab === "accounts" && (
+              <AccountsView
+                accounts={accounts}
+                activeAccountId={activeAccountId}
+                onSelectAccount={handleSelectAccount}
+                onOpenPairModal={handleOpenPairModal}
+                onRefresh={fetchData}
+              />
+            )}
+
             {activeTab === "dashboard" && (
               <DashboardOverview
+                key={`dash-${activeAccountId}`}
                 status={systemStatus}
                 stats={stats}
                 keywords={keywords}
@@ -208,54 +303,57 @@ export function App() {
             )}
 
             {activeTab === "tester" && (
-              <LiveTester onRefreshData={fetchData} />
+              <LiveTester key={`tester-${activeAccountId}`} onRefreshData={fetchData} />
             )}
 
             {activeTab === "keywords" && (
-              <KeywordsView keywords={keywords} onRefresh={fetchData} />
+              <KeywordsView key={`kw-${activeAccountId}`} keywords={keywords} onRefresh={fetchData} />
             )}
 
             {activeTab === "recipients" && (
-              <RecipientsView recipients={recipients} onRefresh={fetchData} />
+              <RecipientsView key={`rec-${activeAccountId}`} recipients={recipients} onRefresh={fetchData} />
             )}
 
             {activeTab === "groups" && (
               <GroupsView
+                key={`grp-${activeAccountId}`}
                 groups={groups}
                 monitorMode={systemStatus?.monitor_mode || "ALL"}
                 systemStatus={systemStatus}
                 onRefresh={fetchData}
-                onOpenTelegramModal={() => setIsTelegramModalOpen(true)}
+                onOpenTelegramModal={() => handleOpenPairModal(activeAccountId)}
               />
             )}
 
             {activeTab === "logs" && (
-              <LogsView logs={logs} onRefresh={fetchData} />
+              <LogsView key={`logs-${activeAccountId}`} logs={logs} onRefresh={fetchData} />
             )}
 
             {activeTab === "stats" && (
-              <StatsView stats={stats} />
+              <StatsView key={`stats-${activeAccountId}`} stats={stats} />
             )}
 
             {activeTab === "settings" && (
               <SettingsView
+                key={`settings-${activeAccountId}`}
                 settings={settings}
                 onRefresh={fetchData}
-                onOpenTelegramModal={() => setIsTelegramModalOpen(true)}
+                onOpenTelegramModal={() => handleOpenPairModal(activeAccountId)}
               />
             )}
 
-            {activeTab === "files" && (
-              <ProductionFilesViewer />
-            )}
+            {activeTab === "files" && <ProductionFilesViewer />}
           </ErrorBoundary>
         </main>
       </div>
 
-      {/* Telegram Auth Modal */}
       <TelegramAuthModal
         isOpen={isTelegramModalOpen}
         onClose={() => setIsTelegramModalOpen(false)}
+        accountId={pairTargetAccountId}
+        accountLabel={pairTargetObj?.label || systemStatus?.account_label}
+        isConnected={pairTargetObj?.is_connected ?? systemStatus?.is_connected ?? false}
+        accountProfile={pairTargetObj?.account ?? systemStatus?.account ?? null}
         status={systemStatus}
         onSuccess={() => {
           fetchData();

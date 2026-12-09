@@ -1,14 +1,35 @@
+export interface TelegramAccountProfile {
+  id: number;
+  first_name: string;
+  last_name?: string;
+  username?: string;
+  phone?: string;
+}
+
+export interface AccountSummary {
+  id: number;
+  label: string;
+  status: "RUNNING" | "STOPPED" | "STARTING" | "STOPPING" | "RECONNECTING" | "ERROR";
+  is_connected: boolean;
+  is_running: boolean;
+  session_exists: boolean;
+  account: TelegramAccountProfile | null;
+  monitor_mode: "ALL" | "SELECTED";
+  active_keywords_count: number;
+  active_recipients_count: number;
+  monitored_groups_count: number;
+  total_forwards_successful: number;
+  last_error: string | null;
+  created_at: string;
+}
+
 export interface SystemStatus {
+  account_id?: number;
+  account_label?: string;
   status: "RUNNING" | "STOPPED" | "STARTING" | "STOPPING" | "RECONNECTING" | "ERROR";
   is_connected: boolean;
   session_exists: boolean;
-  account: {
-    id: number;
-    first_name: string;
-    last_name?: string;
-    username?: string;
-    phone?: string;
-  } | null;
+  account: TelegramAccountProfile | null;
   monitor_mode: "ALL" | "SELECTED";
   matching_rule: string;
   keyword_threshold: number;
@@ -18,6 +39,7 @@ export interface SystemStatus {
 
 export interface Keyword {
   id: number;
+  account_id?: number;
   keyword: string;
   normalized_keyword: string;
   enabled: boolean;
@@ -28,6 +50,7 @@ export interface Keyword {
 
 export interface Recipient {
   id: number;
+  account_id?: number;
   username: string;
   enabled: boolean;
   forwarded_count: number;
@@ -37,6 +60,7 @@ export interface Recipient {
 
 export interface MonitoredGroup {
   id: number;
+  account_id?: number;
   chat_id: number;
   title: string;
   username: string | null;
@@ -51,6 +75,7 @@ export interface MonitoredGroup {
 
 export interface ForwardLog {
   id: number;
+  account_id?: number;
   timestamp: string;
   group_title: string;
   chat_id: number;
